@@ -1,0 +1,106 @@
+/// Cycle-safe, depth-capped planning for nested quote hydration.
+///
+/// The planner is pure: ask it for the ids missing at the next level, fetch them however you
+/// like, put the results in the post list, and ask again. It never expands a post twice and never
+/// asks for anything below its depth cap, so it ends on any quote graph, cyclic ones included.
+namespace leech.engine
+
+/// Hard ceiling on quote nesting, whatever the options or config ask for.
+pub const MAX_QUOTE_DEPTH: u8 = 3
+
+/// Caps a requested quote depth at [[MAX_QUOTE_DEPTH]].
+pub fn clamp_quote_depth(requested: u8) -> u8 {
+    std.num.min(requested, MAX_QUOTE_DEPTH)
+}
+
+/// Breadth-first quote expansion state.
+pub struct QuotePlanner {
+    priv max_depth: u8
+    /// Depth of the posts in `frontier`; the feed's own posts are depth 0.
+    priv depth: u8
+    priv frontier: Vec<str>
+    priv visited: std.SecureMap<str, ()>
+}
+
+/// Starts a planner at the feed's own post ids.
+pub fn QuotePlanner.new(roots: [str], max_depth: u8, key: std.crypto.SipKey) -> QuotePlanner {
+    let frontier = dedup_ids(roots, key)
+    let visited: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for id in frontier { visited.insert(id.clone(), ()) }
+    QuotePlanner { max_depth: clamp_quote_depth(max_depth), depth: 0, frontier, visited }
+}
+
+/// Depth reached so far. Never exceeds [[MAX_QUOTE_DEPTH]].
+pub fn QuotePlanner.depth(p: QuotePlanner) -> u8 { p.depth }
+
+/// Reports whether nothing is left to expand.
+pub fn QuotePlanner.is_done(p: QuotePlanner) -> bool {
+    p.frontier.is_empty() || p.depth >= p.max_depth
+}
+
+/// Moves one level down and returns the ids at that level that `posts` does not hold yet. The
+/// caller fetches those and adds them to `posts` before calling again. An empty answer does not
+/// mean the walk is over: check [[QuotePlanner.is_done]].
+pub fn QuotePlanner.next_level(mut p: QuotePlanner, posts: PostIndex) -> Vec<str> {
+    if p.is_done() { return [] }
+    let next: Vec<str> = []
+    let missing: Vec<str> = []
+    let frontier = std.mem.take(mut p.frontier)
+    for id in frontier {
+        let .Some(quoted) = posts.quoted_id(id) else { continue }
+        if p.visited.contains(quoted) { continue }
+        p.visited.insert(quoted.clone(), ())
+        if !posts.contains(quoted) { missing.push(quoted.clone()) }
+        next.push(quoted)
+    }
+    p.frontier = next
+    p.depth += 1
+    missing
+}
+
+/// Ids of the posts at the depth cap that quote something not reached yet. They get
+/// `quote_truncated_at_max_depth`. Empty until the walk has reached the cap.
+pub fn QuotePlanner.truncated(p: QuotePlanner, posts: PostIndex) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.depth < p.max_depth { return out }
+    for id in p.frontier {
+        if posts.quoted_id(id) is .Some(quoted) {
+            if !p.visited.contains(quoted) { out.push(id.clone()) }
+        }
+    }
+    out
+}
+
+/// Which posts are in hand and what each one quotes.
+pub struct PostIndex {
+    priv quotes: std.SecureMap<str, Option<str>>
+}
+
+/// An index with no posts in it.
+pub fn PostIndex.new(key: std.crypto.SipKey) -> PostIndex {
+    PostIndex { quotes: std.SecureMap.with_key(key) }
+}
+
+/// Indexes every post in `posts`.
+pub fn PostIndex.of_posts(posts: [leech.model.Post], key: std.crypto.SipKey) -> PostIndex {
+    let index = PostIndex.new(key)
+    for p in posts { index.add(p.id, p.quoted_id) }
+    index
+}
+
+/// Records one post and the id it quotes, if any.
+pub fn PostIndex.add(mut x: PostIndex, id: str, quoted: Option<str>) {
+    let kept: Option<str> = match quoted {
+        .Some(q) if !q.is_empty() => .Some(q.clone()),
+        _ => .None,
+    }
+    x.quotes.insert(id.clone(), kept)
+}
+
+/// Reports whether `id` is in hand.
+pub fn PostIndex.contains(x: PostIndex, id: str) -> bool { x.quotes.contains(id) }
+
+/// The id that post `id` quotes, when the post is in hand and quotes one.
+pub fn PostIndex.quoted_id(x: PostIndex, id: str) -> Option<str> {
+    x.quotes.get_cloned(id) ?? .None
+}

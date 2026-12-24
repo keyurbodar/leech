@@ -1,0 +1,348 @@
+/// Exhaustive model of the lease scheduler.
+///
+/// Each step builds a real [[Pool]] from the model state, runs the real [[Pool.acquire]],
+/// [[Pool.release_success]] or [[Pool.release_failure]], and reads the result back, so the search
+/// covers the shipped code. The rules are judged by separate predicates over the model state that
+/// share nothing with the scheduler.
+namespace leech.pool
+
+priv const V_NOW_SEC: i64 = 1_000
+priv const V_NOW_NS: i64 = 1_000_000_000_000
+/// A moment every backoff, park and window in the model is still short of.
+priv const V_LATER_SEC: i64 = 1_500
+priv const V_LATER_NS: i64 = 1_500_000_000_000
+
+@derive(Eq, Hash, Copy)
+priv enum VHealth { Healthy, BackingOff, Probation, Challenged, Dead }
+
+@derive(Eq, Hash, Copy)
+priv struct VAccount {
+    priv health: VHealth,
+    priv remaining: u32,
+    priv in_flight: u32,
+    priv parked: bool,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum VBreach { None, LeasedUnusable, LeasedExcluded, ReserveStarved, BadRemaining, FalseExhaustion }
+
+@derive(Eq, Hash)
+priv struct VState {
+    priv accounts: Vec<VAccount>,
+    /// The rule the last step broke.
+    priv breach: VBreach,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum VOutcome { Ok, OkNearlySpent, OkStaleHeaders, RateLimited, AuthDead, Challenged, Transient, SchemaDrift }
+
+@derive(Eq, Hash, Copy)
+priv enum VAct {
+    /// `exclude` is 0 for none, or one more than the account skipped.
+    Acquire { lane: leech.model.TaskLane, exclude: u64 },
+    Release { at: u64, outcome: VOutcome },
+    /// The account's window resets.
+    WindowReset(u64),
+    /// The account's backoff or quarantine ends.
+    HealthWait(u64),
+}
+
+/// A fault put between the model and the scheduler, to show that each rule can fail.
+@derive(Eq, Copy)
+priv enum VBug { None, ForgetsHealth, IgnoresReserve, IgnoresInFlightCap, SkipsDecrement, TrustsStaleHeaders }
+
+@derive(Copy)
+priv struct VModel {
+    priv accounts: u64,
+    priv limit: u32,
+    priv cfg: PoolSchedulerConfig,
+    /// Whether leases can fail in every way, or only succeed or kill the cookie.
+    priv all_faults: bool,
+    priv bug: VBug,
+}
+
+priv fn v_config(park_at: u32, reserve: u32, limit: u32) -> PoolSchedulerConfig {
+    PoolSchedulerConfig {
+        park_at_remaining: park_at,
+        read_lane_reserve: reserve,
+        max_in_flight_per_cookie: 2,
+        default_bucket_limit: limit,
+    }
+}
+
+priv fn v_state_of(h: VHealth) -> AccountState {
+    match h {
+        .Healthy => AccountState.Healthy,
+        .BackingOff => AccountState.Degraded { consecutive_errors: 1, backoff_until_ns: V_LATER_NS },
+        .Probation => AccountState.Degraded { consecutive_errors: 1, backoff_until_ns: V_NOW_NS },
+        .Challenged => AccountState.Challenged { until_ns: V_LATER_NS, reason: "" },
+        .Dead => AccountState.Dead { reason: "", since_ns: V_NOW_NS },
+    }
+}
+
+priv fn v_health_of(s: AccountState) -> VHealth {
+    match s {
+        .Healthy => .Healthy,
+        .Degraded { backoff_until_ns, .. } => if backoff_until_ns <= V_NOW_NS { .Probation } else { .BackingOff },
+        .Challenged { .. } => .Challenged,
+        .Dead { .. } => .Dead,
+    }
+}
+
+/// The real pool standing for `s`, with every bucket in a window that ends later.
+priv fn v_pool(m: VModel, s: VState) -> Pool {
+    let cfg: PoolSchedulerConfig = m.cfg
+    if m.bug is .IgnoresReserve { cfg.read_lane_reserve = 0 }
+    if m.bug is .IgnoresInFlightCap { cfg.max_in_flight_per_cookie = 3 }
+    let cookies: Vec<leech.model.CookieAccount> = []
+    for i in 0..s.accounts.len() {
+        cookies.push(leech.model.CookieAccount { id: "$i", auth_token: "", ct0: "", tasks: [], labels: [] })
+    }
+    let p: Pool = Pool.new(cookies, cfg)
+    let n: u64 = bucket_number(mut p, "b")
+    for i in 0..s.accounts.len() {
+        let a: VAccount = s.accounts[i]
+        let forgets: bool = m.bug is .ForgetsHealth
+        p.accounts[i].state = if forgets { AccountState.Healthy } else { v_state_of(a.health) }
+        p.accounts[i].in_flight = a.in_flight
+        grow_buckets(mut p.accounts[i], n, m.limit)
+        p.accounts[i].buckets[n] = BucketState {
+            limit: m.limit,
+            remaining: a.remaining,
+            reset_epoch: V_LATER_SEC,
+            in_flight: a.in_flight,
+            parked_until_ns: if a.parked { V_LATER_NS } else { 0 },
+            ewma_ms: 0,
+        }
+    }
+    p
+}
+
+/// The model state `p` stands for.
+priv fn v_read_back(p: Pool) -> VState {
+    let accounts: Vec<VAccount> = []
+    for a in p.accounts {
+        accounts.push(VAccount {
+            health: v_health_of(a.state),
+            remaining: a.buckets[0].remaining,
+            in_flight: a.in_flight,
+            parked: a.buckets[0].parked_until_ns > V_NOW_NS,
+        })
+    }
+    VState { accounts, breach: .None }
+}
+
+priv fn v_usable(h: VHealth) -> bool { h is .Healthy | .Probation }
+
+/// The rule a lease on account `k` broke, given the states around it.
+priv fn v_judge_lease(m: VModel, before: VState, after: VState, k: u64, lane: leech.model.TaskLane, exclude: u64) -> VBreach {
+    let was: VAccount = before.accounts[k]
+    if !v_usable(was.health) || was.parked { return .LeasedUnusable }
+    if exclude == k + 1 { return .LeasedExcluded }
+    if was.remaining <= m.cfg.park_at_remaining || after.accounts[k].remaining + 1 != was.remaining { return .BadRemaining }
+    if lane is .Bulk {
+        let idle: u32 = 0
+        for a in after.accounts {
+            if v_usable(a.health) && a.in_flight == 0 { idle += 1 }
+        }
+        if idle < m.cfg.read_lane_reserve { return .ReserveStarved }
+    }
+    .None
+}
+
+/// Whether some account could have served a `Read`.
+priv fn v_read_possible(m: VModel, s: VState, exclude: u64) -> bool {
+    for i in 0..s.accounts.len() {
+        let a: VAccount = s.accounts[i]
+        let has_room: bool = a.in_flight < m.cfg.max_in_flight_per_cookie && a.remaining > m.cfg.park_at_remaining
+        if exclude != i + 1 && v_usable(a.health) && !a.parked && has_room { return true }
+    }
+    false
+}
+
+priv fn v_acquire(m: VModel, s: VState, lane: leech.model.TaskLane, exclude: u64) -> Option<VState> {
+    let p: Pool = v_pool(m, s)
+    let skip: Vec<str> = if exclude > 0 { ["${exclude - 1}"] } else { [] }
+    let outcome: Result<CookieLease, PoolError> = try p.acquire(lane, "b", skip, V_NOW_NS)
+    match move outcome {
+        .Ok(lease) => {
+            // The model holds the lease as `in_flight`; `v_release` mints it again.
+            let CookieLease { account_id, auth_token: _, ct0: _, bucket: _, acquired_at_ns: _ } = move lease
+            let k: u64 = p.index.lookup(account_id) ?? 0
+            let next: VState = v_read_back(p)
+            if m.bug is .ForgetsHealth {
+                for i in 0..s.accounts.len() { next.accounts[i].health = s.accounts[i].health }
+            }
+            if m.bug is .SkipsDecrement { next.accounts[k].remaining = s.accounts[k].remaining }
+            next.breach = v_judge_lease(m, s, next, k, lane, exclude)
+            .Some(next)
+        },
+        .Err(_) => {
+            if lane is .Read && v_read_possible(m, s, exclude) {
+                let next: VState = s.clone()
+                next.breach = .FalseExhaustion
+                return .Some(next)
+            }
+            .None
+        },
+    }
+}
+
+priv fn v_headers(remaining: u32, limit: u32, reset: i64) -> Vec<leech.transport.Header> {
+    [
+        leech.transport.Header { name: "x-rate-limit-limit", value: "$limit" },
+        leech.transport.Header { name: "x-rate-limit-remaining", value: "$remaining" },
+        leech.transport.Header { name: "x-rate-limit-reset", value: "$reset" },
+    ]
+}
+
+priv fn v_release(m: VModel, s: VState, at: u64, outcome: VOutcome) -> Option<VState> {
+    if s.accounts[at].in_flight == 0 { return .None }
+    let p: Pool = v_pool(m, s)
+    let lease: CookieLease = CookieLease { account_id: "$at", auth_token: "", ct0: "", bucket: "b", acquired_at_ns: V_NOW_NS }
+    match outcome {
+        .Ok => { let _ = p.release_success(move lease, [], 5, V_NOW_NS) },
+        .OkNearlySpent => { let _ = p.release_success(move lease, v_headers(0, m.limit, V_LATER_SEC), 5, V_NOW_NS) },
+        // A late answer that still claims a full window.
+        .OkStaleHeaders => { let _ = p.release_success(move lease, v_headers(m.limit, m.limit, V_LATER_SEC), 5, V_NOW_NS) },
+        .RateLimited => p.release_failure(move lease, .RateLimited, [], V_NOW_NS),
+        .AuthDead => p.release_failure(move lease, .AuthDead, [], V_NOW_NS),
+        .Challenged => p.release_failure(move lease, .Challenged, [], V_NOW_NS),
+        .Transient => p.release_failure(move lease, .Transient, [], V_NOW_NS),
+        .SchemaDrift => p.release_failure(move lease, .SchemaDrift, [], V_NOW_NS),
+    }
+    let next: VState = v_read_back(p)
+    if m.bug is .TrustsStaleHeaders && outcome is .OkStaleHeaders { next.accounts[at].remaining = m.limit }
+    // Within one window a release never gives requests back.
+    if next.accounts[at].remaining > s.accounts[at].remaining { next.breach = .BadRemaining }
+    // A dead cookie stays dead whatever its last requests answer.
+    if s.accounts[at].health is .Dead && !(next.accounts[at].health is .Dead) { next.breach = .LeasedUnusable }
+    .Some(next)
+}
+
+impl verify.Model<VState, VAct> for VModel {
+    fn init(m: Self, mut out: Vec<VState>) {
+        let fresh: VAccount = VAccount { health: .Healthy, remaining: m.limit, in_flight: 0, parked: false }
+        out.push(VState { accounts: Vec.filled<VAccount>(m.accounts, fresh), breach: .None })
+    }
+
+    fn actions(m: Self, s: VState, mut out: Vec<VAct>) {
+        if !(s.breach is .None) { return }
+        for exclude in 0..m.accounts + 1 {
+            out.push(.Acquire { lane: .Read, exclude })
+            out.push(.Acquire { lane: .Bulk, exclude })
+        }
+        for at in 0..m.accounts {
+            if s.accounts[at].in_flight > 0 {
+                out.push(.Release { at, outcome: .Ok })
+                out.push(.Release { at, outcome: .AuthDead })
+                if m.all_faults {
+                    out.push(.Release { at, outcome: .OkNearlySpent })
+                    out.push(.Release { at, outcome: .OkStaleHeaders })
+                    out.push(.Release { at, outcome: .RateLimited })
+                    out.push(.Release { at, outcome: .Challenged })
+                    out.push(.Release { at, outcome: .Transient })
+                    out.push(.Release { at, outcome: .SchemaDrift })
+                }
+            }
+            out.push(.WindowReset(at))
+            if s.accounts[at].health is .BackingOff | .Challenged { out.push(.HealthWait(at)) }
+        }
+    }
+
+    fn step(m: Self, s: VState, a: VAct) -> Option<VState> {
+        match a {
+            .Acquire { lane, exclude } => v_acquire(m, s, lane, exclude),
+            .Release { at, outcome } => v_release(m, s, at, outcome),
+            .WindowReset(at) => {
+                let p: Pool = v_pool(m, s)
+                p.accounts[at].buckets[0].reset_epoch = V_NOW_SEC
+                if s.accounts[at].parked { p.accounts[at].buckets[0].parked_until_ns = V_NOW_NS }
+                refresh_bucket(mut p.accounts[at].buckets[0], V_NOW_NS, m.cfg.park_at_remaining)
+                let next: VState = v_read_back(p)
+                if m.bug is .ForgetsHealth {
+                    for i in 0..s.accounts.len() { next.accounts[i].health = s.accounts[i].health }
+                }
+                .Some(next)
+            },
+            .HealthWait(at) => {
+                let next: VState = s.clone()
+                if s.accounts[at].health is .Challenged {
+                    // Quarantine must end in probation, never straight in full health.
+                    let p: Pool = v_pool(m, s)
+                    p.accounts[at].state = AccountState.Challenged { until_ns: V_NOW_NS, reason: "" }
+                    refresh_health(mut p.accounts[at], V_NOW_NS)
+                    next.accounts[at].health = v_health_of(p.accounts[at].state)
+                } else {
+                    next.accounts[at].health = .Probation
+                }
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(m: Self, s: VState, mut out: Vec<verify.FailureId>) {
+        for a in s.accounts {
+            if a.in_flight > m.cfg.max_in_flight_per_cookie { out.push(v_failure("in_flight_over_cap")) }
+            if a.remaining > m.limit { out.push(v_failure("remaining_out_of_range")) }
+        }
+        match s.breach {
+            .None => {},
+            .LeasedUnusable => out.push(v_failure("leased_unusable")),
+            .LeasedExcluded => out.push(v_failure("leased_excluded")),
+            .ReserveStarved => out.push(v_failure("reserve_starved")),
+            .BadRemaining => out.push(v_failure("bad_remaining")),
+            .FalseExhaustion => out.push(v_failure("false_exhaustion")),
+        }
+    }
+}
+
+priv fn v_failure(name: str) -> verify.FailureId {
+    verify.FailureId.invariant("state", verify.FailureKind.Custom(name.clone()))
+}
+
+impl verify.Named<VAct> for VModel {
+    fn action_name(_m: Self, a: VAct) -> str {
+        match a {
+            .Acquire { .. } => "acquire",
+            .Release { .. } => "release",
+            .WindowReset(_) => "window_reset",
+            .HealthWait(_) => "health_wait",
+        }
+    }
+}
+
+/// Two accounts, `reserve` of them reserved, every kind of failure. The limit leaves room for a
+/// third open request, so it is the cap that stops it and not an empty window.
+priv fn v_all_faults(reserve: u32, bug: VBug) -> VModel {
+    VModel { accounts: 2, limit: 4, cfg: v_config(1, reserve, 4), all_faults: true, bug }
+}
+
+/// Three accounts, two reserved, windows spent down to zero.
+priv fn v_deep_reserve(bug: VBug) -> VModel {
+    VModel { accounts: 3, limit: 3, cfg: v_config(0, 2, 3), all_faults: false, bug }
+}
+
+test "with every failure kind, no unusable cookie is leased and every count stays in range" {
+    let spec = verify.spec<VModel, VState, VAct>(v_all_faults(1, .None))
+    let _ = spec.explore(.{ name: "pool_all_faults", deadlock: false, max_states: .Some(200_000) })
+}
+
+test "three cookies spent to zero keep two idle for reads and never underflow" {
+    let spec = verify.spec<VModel, VState, VAct>(v_deep_reserve(.None))
+    let _ = spec.explore(.{ name: "pool_deep_reserve", deadlock: false, max_states: .Some(200_000) })
+}
+
+priv fn v_proof(m: VModel) -> verify.Proof<VAct> {
+    verify.spec<VModel, VState, VAct>(m).try_explore(.{ name: "pool_mutant", deadlock: false, max_states: .Some(200_000) }).verdict
+}
+
+test "each rule catches the fault it is there for" {
+    verify.assert_all_break([
+        verify.breaks("forgets_health", v_proof(v_all_faults(0, .ForgetsHealth)), op: .Some("state"), kind: .Some(verify.FailureKind.Custom("leased_unusable"))),
+        verify.breaks("ignores_reserve", v_proof(v_deep_reserve(.IgnoresReserve)), op: .Some("state"), kind: .Some(verify.FailureKind.Custom("reserve_starved"))),
+        verify.breaks("ignores_in_flight_cap", v_proof(v_all_faults(1, .IgnoresInFlightCap)), op: .Some("state"), kind: .Some(verify.FailureKind.Custom("in_flight_over_cap"))),
+        verify.breaks("skips_decrement", v_proof(v_all_faults(1, .SkipsDecrement)), op: .Some("state"), kind: .Some(verify.FailureKind.Custom("bad_remaining"))),
+        verify.breaks("trusts_stale_headers", v_proof(v_all_faults(1, .TrustsStaleHeaders)), op: .Some("state"), kind: .Some(verify.FailureKind.Custom("bad_remaining"))),
+    ])
+}

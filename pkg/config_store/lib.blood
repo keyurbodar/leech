@@ -1,0 +1,510 @@
+namespace leech.config_store
+
+// `~/.config/leech/config.toml` and `cookies.toml`. Error messages name keys and files but never
+// echo values, because cookie files hold live session tokens.
+
+priv const DEFAULT_CONFIG_PATH: str = "~/.config/leech/config.toml"
+priv const DEFAULT_COOKIES_PATH: str = "~/.config/leech/cookies.toml"
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io { path: str, message: str },
+    Parse { path: str, message: str },
+    Invalid { path: str, key: str, message: str },
+    AccountNotFound { path: str, id: str },
+}
+
+@derive(Eq, Show)
+pub struct GeneralConfig {
+    pub db_path: str
+    pub cookies_path: str
+    pub default_format: str
+}
+
+@derive(Eq, Show)
+pub struct FallbackConfig {
+    pub order: Vec<str>
+    pub fxtwitter_url: str
+    pub allow_multi_client_buckets: bool
+}
+
+@derive(Eq, Show)
+pub struct HydrationConfig {
+    pub max_quote_depth: u32
+    pub expand_articles: bool
+    pub thread_mode: str
+    pub max_thread_hydrations: u32
+}
+
+@derive(Eq, Show)
+pub struct CacheConfig {
+    pub timeline_ttl_sec: u64
+    pub recent_post_ttl_sec: u64
+    pub immutable_post_ttl_sec: u64
+    pub profile_ttl_sec: u64
+}
+
+@derive(Eq, Show)
+pub struct PoolConfig {
+    pub park_at_remaining: u32
+    pub read_lane_reserve: u32
+    pub max_concurrency: u32
+    pub max_in_flight_per_cookie: u32
+    pub hedge_delay_ms: u64
+    pub quote_batch_window_ms: u64
+    pub stale_while_revalidate: bool
+}
+
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub transport: str
+    pub http_listen: str
+    pub emit_events: bool
+    pub run_scheduler: bool
+}
+
+@derive(Eq, Show)
+pub struct ScheduleConfig {
+    pub name: str
+    pub cron: str
+    pub strategy: str
+    pub targets: Vec<str>
+    pub script: Option<str>
+    pub emit_mcp_event: bool
+}
+
+@derive(Eq, Show)
+pub struct LeechConfig {
+    pub general: GeneralConfig
+    pub fallback: FallbackConfig
+    pub hydration: HydrationConfig
+    pub cache: CacheConfig
+    pub pool: PoolConfig
+    pub mcp: McpConfig
+    pub schedules: Vec<ScheduleConfig>
+}
+
+pub fn default_config() -> LeechConfig {
+    LeechConfig {
+        general: GeneralConfig {
+            db_path: "~/.local/share/leech/leech.db",
+            cookies_path: DEFAULT_COOKIES_PATH.clone(),
+            default_format: "markdown",
+        },
+        fallback: FallbackConfig {
+            order: ["cache", "guest", "pool", "fxtwitter"],
+            fxtwitter_url: "https://api.fxtwitter.com",
+            allow_multi_client_buckets: true,
+        },
+        hydration: HydrationConfig {
+            max_quote_depth: 3,
+            expand_articles: true,
+            thread_mode: "stitch",
+            max_thread_hydrations: 5,
+        },
+        cache: CacheConfig {
+            timeline_ttl_sec: 180,
+            recent_post_ttl_sec: 900,
+            immutable_post_ttl_sec: 604800,
+            profile_ttl_sec: 604800,
+        },
+        pool: PoolConfig {
+            park_at_remaining: 2,
+            read_lane_reserve: 2,
+            max_concurrency: 16,
+            max_in_flight_per_cookie: 2,
+            hedge_delay_ms: 600,
+            quote_batch_window_ms: 30,
+            stale_while_revalidate: true,
+        },
+        mcp: McpConfig {
+            transport: "stdio",
+            http_listen: "127.0.0.1:8787",
+            emit_events: true,
+            run_scheduler: true,
+        },
+        schedules: [],
+    }
+}
+
+// ---- paths and files ----
+
+/// Replaces a leading `~` or `~/` with `$HOME`. Other paths, and any path when `HOME` is unset,
+/// come back unchanged.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let .Some(home) = std.sys.Env.var("HOME") else { return path.clone() }
+    if home.len() == 0 { return path.clone() }
+    let rest: view str = path[1..path.len()]
+    "$home$rest"
+}
+
+// The path to read, and whether the user named it (argument or environment).
+priv fn resolve_path(path: Option<str>, env_name: str, fallback: str) -> (str, bool) needs { std.sys.Env } {
+    if path is .Some(p) { return (expand_tilde(p), true) }
+    if std.sys.Env.var(env_name) is .Some(p) && p.len() > 0 { return (expand_tilde(p), true) }
+    (expand_tilde(fallback), false)
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> ConfigError {
+    ConfigError.Io { path: path.clone(), message: "$e" }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail io_error(path, e) }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(path, std.sys.io(kind, at))
+        std.Malformed { .. } => fail ConfigError.Parse { path: path.clone(), message: "not valid UTF-8" }
+    }
+}
+
+// `Fs.write` renames a synced sibling over `path`, creates it `0600`, and keeps an existing mode.
+priv fn write_file(path: str, text: str) -> () needs { std.sys.Fs } fails { ConfigError } {
+    let dir: str = std.path.parent(path) ?? ""
+    try {
+        if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, text)?
+    } catch { e => fail io_error(path, e) }
+}
+
+// ---- typed TOML access ----
+
+// One table of a document, with the names an error message needs.
+priv struct Section {
+    path: str
+    name: str
+    table: toml.Value
+}
+
+priv fn parse_toml(text: str, path: str) -> toml.Value fails { ConfigError } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError.Parse { path: path.clone(), message: "line $line, column $col: $msg" }
+    }
+}
+
+priv fn invalid(s: Section, key: str, want: str) -> ConfigError {
+    ConfigError.Invalid { path: s.path.clone(), key: "${s.name}.$key", message: "expected $want" }
+}
+
+priv fn section(doc: toml.Value, path: str, name: str) -> Section fails { ConfigError } {
+    let table: toml.Value = toml.Value.Table { entries: [] }
+    if doc.get(name) is .Some(v) {
+        if !(v is .Table(_)) { fail ConfigError.Invalid { path: path.clone(), key: name.clone(), message: "expected a table" } }
+        table = v.clone()
+    }
+    Section { path: path.clone(), name: name.clone(), table: move table }
+}
+
+// The tables of the `[[name]]` array, empty when absent.
+priv fn sections(doc: toml.Value, path: str, name: str) -> Vec<Section> fails { ConfigError } {
+    let out: Vec<Section> = []
+    let .Some(v) = doc.get(name) else { return out }
+    let .Array(items) = v else {
+        fail ConfigError.Invalid { path: path.clone(), key: name.clone(), message: "expected [[$name]] tables" }
+    }
+    for i in 0u64..items.len() {
+        if !(items[i] is .Table(_)) {
+            fail ConfigError.Invalid { path: path.clone(), key: "$name[${i}]", message: "expected a table" }
+        }
+        out.push(Section { path: path.clone(), name: "$name[${i}]", table: items[i].clone() })
+    }
+    out
+}
+
+priv fn get_text(s: Section, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback.clone() }
+    match v {
+        .Str(text) => text.clone(),
+        _ => fail invalid(s, key, "a string"),
+    }
+}
+
+priv fn need_text(s: Section, key: str) -> str fails { ConfigError } {
+    let text = get_text(s, key, "")?
+    if text.len() == 0 { fail invalid(s, key, "a non-empty string") }
+    text
+}
+
+priv fn get_flag(s: Section, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback }
+    match v {
+        .Bool(b) => b,
+        _ => fail invalid(s, key, "true or false"),
+    }
+}
+
+priv fn get_count(s: Section, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback }
+    match v {
+        .Int(n) => if n >= 0 { n.to_u64() } else { fail invalid(s, key, "zero or more") },
+        _ => fail invalid(s, key, "an integer"),
+    }
+}
+
+priv fn get_small(s: Section, key: str, fallback: u32) -> u32 fails { ConfigError } {
+    let n = get_count(s, key, fallback.to_u64())?
+    if n > 4294967295u64 { fail invalid(s, key, "at most 4294967295") }
+    n.to_u32()
+}
+
+priv fn get_texts(s: Section, key: str, fallback: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback.clone() }
+    let .Array(items) = v else { fail invalid(s, key, "an array of strings") }
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Str(text) => out.push(text.clone()),
+            _ => fail invalid(s, key, "an array of strings"),
+        }
+    }
+    out
+}
+
+// ---- config.toml ----
+
+/// Loads the config from `path`, else `$LEECH_CONFIG`, else `~/.config/leech/config.toml`. A
+/// missing file gives [[default_config]], and a missing key its default. Paths inside the config
+/// are returned as written: pass them through [[expand_tilde]] before use.
+pub fn load_config(path: Option<str>) -> LeechConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let (file, _) = resolve_path(path, "LEECH_CONFIG", DEFAULT_CONFIG_PATH)
+    if !file_exists(file)? { return default_config() }
+    parse_config(read_file(file)?, file)?
+}
+
+/// Parses config TOML. `origin` names the source in errors.
+pub fn parse_config(text: str, origin: str) -> LeechConfig fails { ConfigError } {
+    let doc = parse_toml(text, origin)?
+    let d = default_config()
+    let general = section(doc, origin, "general")?
+    let fallback = section(doc, origin, "fallback")?
+    let hydration = section(doc, origin, "hydration")?
+    let cache = section(doc, origin, "cache")?
+    let pool = section(doc, origin, "pool")?
+    let mcp = section(doc, origin, "mcp")?
+    let schedules: Vec<ScheduleConfig> = []
+    for s in sections(doc, origin, "schedules")? { schedules.push(parse_schedule(s)?) }
+    LeechConfig {
+        general: GeneralConfig {
+            db_path: get_text(general, "db_path", d.general.db_path)?,
+            cookies_path: get_text(general, "cookies_path", d.general.cookies_path)?,
+            default_format: get_text(general, "default_format", d.general.default_format)?,
+        },
+        fallback: FallbackConfig {
+            order: get_texts(fallback, "order", d.fallback.order)?,
+            fxtwitter_url: get_text(fallback, "fxtwitter_url", d.fallback.fxtwitter_url)?,
+            allow_multi_client_buckets: get_flag(fallback, "allow_multi_client_buckets", d.fallback.allow_multi_client_buckets)?,
+        },
+        hydration: HydrationConfig {
+            max_quote_depth: get_small(hydration, "max_quote_depth", d.hydration.max_quote_depth)?,
+            expand_articles: get_flag(hydration, "expand_articles", d.hydration.expand_articles)?,
+            thread_mode: get_text(hydration, "thread_mode", d.hydration.thread_mode)?,
+            max_thread_hydrations: get_small(hydration, "max_thread_hydrations", d.hydration.max_thread_hydrations)?,
+        },
+        cache: CacheConfig {
+            timeline_ttl_sec: get_count(cache, "timeline_ttl_sec", d.cache.timeline_ttl_sec)?,
+            recent_post_ttl_sec: get_count(cache, "recent_post_ttl_sec", d.cache.recent_post_ttl_sec)?,
+            immutable_post_ttl_sec: get_count(cache, "immutable_post_ttl_sec", d.cache.immutable_post_ttl_sec)?,
+            profile_ttl_sec: get_count(cache, "profile_ttl_sec", d.cache.profile_ttl_sec)?,
+        },
+        pool: PoolConfig {
+            park_at_remaining: get_small(pool, "park_at_remaining", d.pool.park_at_remaining)?,
+            read_lane_reserve: get_small(pool, "read_lane_reserve", d.pool.read_lane_reserve)?,
+            max_concurrency: get_small(pool, "max_concurrency", d.pool.max_concurrency)?,
+            max_in_flight_per_cookie: get_small(pool, "max_in_flight_per_cookie", d.pool.max_in_flight_per_cookie)?,
+            hedge_delay_ms: get_count(pool, "hedge_delay_ms", d.pool.hedge_delay_ms)?,
+            quote_batch_window_ms: get_count(pool, "quote_batch_window_ms", d.pool.quote_batch_window_ms)?,
+            stale_while_revalidate: get_flag(pool, "stale_while_revalidate", d.pool.stale_while_revalidate)?,
+        },
+        mcp: McpConfig {
+            transport: get_text(mcp, "transport", d.mcp.transport)?,
+            http_listen: get_text(mcp, "http_listen", d.mcp.http_listen)?,
+            emit_events: get_flag(mcp, "emit_events", d.mcp.emit_events)?,
+            run_scheduler: get_flag(mcp, "run_scheduler", d.mcp.run_scheduler)?,
+        },
+        schedules: move schedules,
+    }
+}
+
+priv fn parse_schedule(s: Section) -> ScheduleConfig fails { ConfigError } {
+    let script = get_text(s, "script", "")?
+    ScheduleConfig {
+        name: need_text(s, "name")?,
+        cron: need_text(s, "cron")?,
+        strategy: get_text(s, "strategy", "search_multiplex")?,
+        targets: get_texts(s, "targets", [])?,
+        script: if script.len() > 0 { Option.Some(script) } else { Option.None },
+        emit_mcp_event: get_flag(s, "emit_mcp_event", true)?,
+    }
+}
+
+/// Writes `cfg` as TOML that [[parse_config]] reads back to an equal value.
+pub fn render_config(cfg: LeechConfig) -> str {
+    let out: str = "[general]\n"
+    put_text(mut out, "db_path", cfg.general.db_path)
+    put_text(mut out, "cookies_path", cfg.general.cookies_path)
+    put_text(mut out, "default_format", cfg.general.default_format)
+    out.push("\n[fallback]\n")
+    put_texts(mut out, "order", cfg.fallback.order)
+    put_text(mut out, "fxtwitter_url", cfg.fallback.fxtwitter_url)
+    put_raw(mut out, "allow_multi_client_buckets", "${cfg.fallback.allow_multi_client_buckets}")
+    out.push("\n[hydration]\n")
+    put_raw(mut out, "max_quote_depth", "${cfg.hydration.max_quote_depth}")
+    put_raw(mut out, "expand_articles", "${cfg.hydration.expand_articles}")
+    put_text(mut out, "thread_mode", cfg.hydration.thread_mode)
+    put_raw(mut out, "max_thread_hydrations", "${cfg.hydration.max_thread_hydrations}")
+    out.push("\n[cache]\n")
+    put_raw(mut out, "timeline_ttl_sec", "${cfg.cache.timeline_ttl_sec}")
+    put_raw(mut out, "recent_post_ttl_sec", "${cfg.cache.recent_post_ttl_sec}")
+    put_raw(mut out, "immutable_post_ttl_sec", "${cfg.cache.immutable_post_ttl_sec}")
+    put_raw(mut out, "profile_ttl_sec", "${cfg.cache.profile_ttl_sec}")
+    out.push("\n[pool]\n")
+    put_raw(mut out, "park_at_remaining", "${cfg.pool.park_at_remaining}")
+    put_raw(mut out, "read_lane_reserve", "${cfg.pool.read_lane_reserve}")
+    put_raw(mut out, "max_concurrency", "${cfg.pool.max_concurrency}")
+    put_raw(mut out, "max_in_flight_per_cookie", "${cfg.pool.max_in_flight_per_cookie}")
+    put_raw(mut out, "hedge_delay_ms", "${cfg.pool.hedge_delay_ms}")
+    put_raw(mut out, "quote_batch_window_ms", "${cfg.pool.quote_batch_window_ms}")
+    put_raw(mut out, "stale_while_revalidate", "${cfg.pool.stale_while_revalidate}")
+    out.push("\n[mcp]\n")
+    put_text(mut out, "transport", cfg.mcp.transport)
+    put_text(mut out, "http_listen", cfg.mcp.http_listen)
+    put_raw(mut out, "emit_events", "${cfg.mcp.emit_events}")
+    put_raw(mut out, "run_scheduler", "${cfg.mcp.run_scheduler}")
+    for s in cfg.schedules {
+        out.push("\n[[schedules]]\n")
+        put_text(mut out, "name", s.name)
+        put_text(mut out, "cron", s.cron)
+        put_text(mut out, "strategy", s.strategy)
+        put_texts(mut out, "targets", s.targets)
+        if s.script is .Some(script) { put_text(mut out, "script", script) }
+        put_raw(mut out, "emit_mcp_event", "${s.emit_mcp_event}")
+    }
+    out
+}
+
+priv fn put_raw(mut out: str, key: str, raw: str) {
+    out.push(key)
+    out.push(" = ")
+    out.push(raw)
+    out.push("\n")
+}
+
+priv fn put_text(mut out: str, key: str, text: str) {
+    put_raw(mut out, key, toml.format_toml_string(text))
+}
+
+priv fn put_texts(mut out: str, key: str, items: Vec<str>) {
+    let raw: str = "["
+    for i in 0u64..items.len() {
+        if i > 0 { raw.push(", ") }
+        raw.push(toml.format_toml_string(items[i]))
+    }
+    raw.push("]")
+    put_raw(mut out, key, raw)
+}
+
+// ---- cookies.toml ----
+
+/// Loads cookie accounts from `path`, else `$LEECH_COOKIES`, else `~/.config/leech/cookies.toml`.
+/// A missing default file is an empty pool (guest access still works); a missing file the user
+/// named is an error.
+pub fn load_cookies(path: Option<str>) -> Vec<leech.model.CookieAccount> needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let (file, named) = resolve_path(path, "LEECH_COOKIES", DEFAULT_COOKIES_PATH)
+    if !named && !file_exists(file)? { return [] }
+    parse_cookies(read_file(file)?, file)?
+}
+
+/// Parses `[[accounts]]` TOML. Ids must be unique, since updates and pool state are keyed by them.
+pub fn parse_cookies(text: str, origin: str) -> Vec<leech.model.CookieAccount> fails { ConfigError } {
+    let doc = parse_toml(text, origin)?
+    let out: Vec<leech.model.CookieAccount> = []
+    for s in sections(doc, origin, "accounts")? {
+        let account = leech.model.CookieAccount {
+            id: need_text(s, "id")?,
+            auth_token: need_text(s, "auth_token")?,
+            ct0: need_text(s, "ct0")?,
+            tasks: get_texts(s, "tasks", default_tasks())?,
+            labels: get_texts(s, "labels", [])?,
+        }
+        for seen in out {
+            if seen.id == account.id { fail invalid(s, "id", "an id no other account uses") }
+        }
+        out.push(move account)
+    }
+    out
+}
+
+priv fn default_tasks() -> Vec<str> { ["read", "bulk"] }
+
+/// Writes `accounts` as TOML that [[parse_cookies]] reads back unchanged.
+pub fn render_cookies(accounts: [leech.model.CookieAccount]) -> str {
+    let out: str = ""
+    for a in accounts {
+        if out.len() > 0 { out.push("\n") }
+        out.push("[[accounts]]\n")
+        put_text(mut out, "id", a.id)
+        put_text(mut out, "auth_token", a.auth_token)
+        put_text(mut out, "ct0", a.ct0)
+        put_texts(mut out, "tasks", a.tasks)
+        put_texts(mut out, "labels", a.labels)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ImportedAccount {
+    id: str
+    auth_token: str
+    ct0: str
+    allowed_tasks: Option<Vec<str>>
+    labels: Option<Vec<str>>
+}
+
+/// Converts a JSON array of `{id, auth_token, ct0, allowed_tasks, labels}` into a cookies file at
+/// `toml_out_path`, replacing it, and returns how many accounts it holds. The result is checked
+/// before anything is written.
+pub fn import_cookies_json(json_path: str, toml_out_path: str) -> u64 needs { std.sys.Fs } fails { ConfigError } {
+    let text = read_file(json_path)?
+    let rows = try { std.json.decode<Vec<ImportedAccount>>(text)? } catch {
+        std.json.Bad { at, expected, field, .. } => fail ConfigError.Parse {
+            path: json_path.clone(),
+            message: "byte $at: expected $expected in field ${field ?? "(top level)"}",
+        }
+    }
+    let accounts: Vec<leech.model.CookieAccount> = []
+    for r in rows {
+        accounts.push(leech.model.CookieAccount {
+            id: r.id.clone(),
+            auth_token: r.auth_token.clone(),
+            ct0: r.ct0.clone(),
+            tasks: r.allowed_tasks.clone() ?? default_tasks(),
+            labels: r.labels.clone() ?? [],
+        })
+    }
+    let out = render_cookies(accounts)
+    let checked = parse_cookies(out, json_path)?
+    write_file(toml_out_path, out)?
+    checked.len()
+}
+
+/// Replaces the `ct0` of account `account_id`, keeping every other byte of the file, comments
+/// included.
+pub fn update_cookie_ct0(toml_path: str, account_id: str, new_ct0: str) -> () needs { std.sys.Fs } fails { ConfigError } {
+    let text = read_file(toml_path)?
+    let accounts = parse_cookies(text, toml_path)?
+    let .Some(i) = accounts.find_index(|a| a.id == account_id) else {
+        fail ConfigError.AccountNotFound { path: toml_path.clone(), id: account_id.clone() }
+    }
+    let key: str = "accounts[${i}].ct0"
+    if new_ct0.len() == 0 {
+        fail ConfigError.Invalid { path: toml_path.clone(), key, message: "expected a non-empty string" }
+    }
+    if accounts[i].ct0 == new_ct0 { return }
+    let edited = try { toml.set_string_with(text, key, new_ct0, toml.Spec.V1_1)? } catch {
+        _ => fail ConfigError.Invalid { path: toml_path.clone(), key, message: "could not be edited in place" }
+    }
+    write_file(toml_path, edited)?
+}

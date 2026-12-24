@@ -1,0 +1,189 @@
+/// Fetching posts by id, and filling in the posts that feed items quote.
+namespace leech.engine
+
+/// Ids in one `TweetResultsByRestIds` request.
+priv const POSTS_PER_BATCH: u64 = 50
+/// Posts fetched one by one, by guest token or FxTwitter, when no cookie can take a batch.
+priv const MAX_SINGLES: u64 = 50
+
+/// Posts by id in one request, using cookies only.
+priv fn batch_call(e: Engine, ids: Vec<str>, lane: leech.model.TaskLane) -> Call {
+    Call { steps: plan_steps(e.cfg.fallback, .None, tweet_batch_ops(ids), .None), lane, account: .None }
+}
+
+/// One post, from the cheapest tier that has it.
+priv fn single_call(e: Engine, id: str, with_cookies: bool) -> Call {
+    let cookie: Vec<XOp> = if with_cookies { tweet_batch_ops([id.clone()]) } else { [] }
+    let fx: FxCall = FxCall.Status { id: id.clone() }
+    Call {
+        steps: plan_steps(e.cfg.fallback, Option.Some(tweet_by_id_op(id)), cookie, Option.Some(fx)),
+        lane: .Read,
+        account: .None,
+    }
+}
+
+/// Splits `ids` into runs of [[POSTS_PER_BATCH]].
+priv fn id_batches(ids: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end: u64 = std.num.min<u64>(at + POSTS_PER_BATCH, ids.len())
+        out.push(ids.slice(at, end))
+        at = end
+    }
+    out
+}
+
+/// Every post and user in a by-id response.
+priv fn parse_posts(reply: Reply, now: i64) -> (Vec<leech.model.Post>, Vec<leech.model.User>) fails { leech.parser.ParseError } {
+    if reply.tier != "fxtwitter" { return leech.parser.parse_tweet_batch(reply.body, reply.tier, now)? }
+    let (focal, others, users) = leech.parser.parse_fxtwitter_status(reply.body, now)?
+    let posts: Vec<leech.model.Post> = []
+    match move focal {
+        .Some(p) => posts.push(p),
+        .None => (),
+    }
+    posts.append_move(move others)
+    (posts, users)
+}
+
+/// Adds a by-id response to `g`. `.Some` says why it could not be used.
+priv fn take_posts(mut g: Gather, reply: Result<Reply, str>, now: i64) -> Option<str> {
+    match reply {
+        .Err(why) => Option.Some(why.clone()),
+        .Ok(r) => match (try parse_posts(r, now)) {
+            .Ok((posts, users)) => {
+                gather_add(mut g, move posts, move users)
+                Option.None
+            }
+            .Err(err) => Option.Some("${r.tier}: $err"),
+        },
+    }
+}
+
+/// Brings `ids` into `g`: from the caches unless `fresh`, then from the network. When every tier
+/// fails, a stale copy is used and a warning noted.
+priv fn fetch_posts(mut e: Engine, mut g: Gather, ids: [str], fresh: bool)
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let wanted: Vec<str> = dedup_ids(ids, e.key)
+    let missing: Vec<str> = if fresh { wanted } else { take_cached_posts(mut e, mut g, wanted, false)? }
+    if missing.is_empty() { return }
+    let groups: Vec<Vec<str>> = id_batches(missing)
+    let calls: Vec<Call> = []
+    if missing.len() == 1 {
+        calls.push(single_call(e, missing[0], true))
+    } else {
+        for ids_here in groups { calls.push(batch_call(e, ids_here, .Read)) }
+    }
+    let failed: Vec<str> = []
+    let why: str = ""
+    let replies: Vec<Result<Reply, str>> = dispatch(mut e, mut g.tally, calls)?
+    let now: i64 = now_ns()
+    for i in 0..replies.len() {
+        if take_posts(mut g, replies[i], now) is .Some(problem) {
+            why = problem
+            for id in groups[i] { failed.push(id.clone()) }
+        }
+    }
+    if failed.len() > 0 && missing.len() > 1 {
+        failed = fetch_singles(mut e, mut g, failed)?
+    }
+    if failed.is_empty() { return }
+    let lost: Vec<str> = take_cached_posts(mut e, mut g, failed, true)?
+    if lost.len() < failed.len() { tally_warn(mut g.tally, "X could not be reached; some posts come from an old cached copy") }
+    if lost.len() > 0 { tally_warn(mut g.tally, "${lost.len()} posts could not be fetched ($why)") }
+}
+
+/// Fetches posts one by one without cookies, for when no batch got through. Returns the ids that
+/// failed here too.
+priv fn fetch_singles(mut e: Engine, mut g: Gather, ids: Vec<str>) -> Vec<str>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let failed: Vec<str> = []
+    let calls: Vec<Call> = []
+    for i in 0..ids.len() {
+        if i < MAX_SINGLES { calls.push(single_call(e, ids[i], false)) } else { failed.push(ids[i].clone()) }
+    }
+    let replies: Vec<Result<Reply, str>> = dispatch(mut e, mut g.tally, calls)?
+    let now: i64 = now_ns()
+    for i in 0..replies.len() {
+        if take_posts(mut g, replies[i], now) is .Some(_) { failed.push(ids[i].clone()) }
+    }
+    failed
+}
+
+/// Fetches what `items` quote, down to `max_depth` levels with one batch per level, saves
+/// everything new, and flags the posts whose quote lies below the cap.
+priv fn complete_graph(mut e: Engine, mut g: Gather, items: [str], max_depth: u8)
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let planner: QuotePlanner = QuotePlanner.new(quote_roots(items, g.posts, e.key), max_depth, e.key)
+    while !planner.is_done() {
+        let missing: Vec<str> = planner.next_level(PostIndex.of_posts(g.posts, e.key))
+        if !missing.is_empty() { fetch_posts(mut e, mut g, missing, false)? }
+    }
+    // Saved before flagging: the flag describes this result, not the post.
+    save_gathered(mut e, mut g)?
+    let cut: Vec<str> = planner.truncated(PostIndex.of_posts(g.posts, e.key))
+    let flagged: std.SecureMap<str, ()> = std.SecureMap.with_key(e.key)
+    for id in cut { flagged.insert(id.clone(), ()) }
+    for p in mut g.posts { p.quote_truncated_at_max_depth = flagged.contains(p.id) }
+}
+
+/// `items` and the posts they repost, which is where quotes are looked for.
+priv fn quote_roots(items: [str], posts: Vec<leech.model.Post>, key: std.crypto.SipKey) -> Vec<str> {
+    let shown: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for id in items { shown.insert(id.clone(), ()) }
+    let out: Vec<str> = items.to_vec()
+    for p in posts {
+        if p.retweeted_id is .Some(original) && shown.contains(p.id) { out.push(original.clone()) }
+    }
+    out
+}
+
+/// The quote depth `opts` or else the config asks for.
+priv fn quote_depth(e: Engine, opts: EngineOptions) -> u8 {
+    match opts.max_quote_depth {
+        .Some(d) => clamp_quote_depth(d),
+        .None => std.num.min<u32>(e.cfg.hydration.max_quote_depth, MAX_QUOTE_DEPTH.to_u32()).to_u8(),
+    }
+}
+
+/// Fetches posts by id, or by URL, with the posts they quote. Ids that name nothing are listed in
+/// `meta.warning`; the call fails only when no post at all could be read.
+pub fn get_posts_by_ids(mut e: Engine, ids: [str], opts: EngineOptions) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let wanted: Vec<str> = []
+    for raw in ids {
+        match leech.parser.parse_target(raw) {
+            .PostId { id } if is_numeric_id(id) => wanted.push(id.clone()),
+            _ => fail EngineError.BadTarget { target: raw.clone() },
+        }
+    }
+    let items: Vec<str> = dedup_ids(wanted, e.key)
+    let g: Gather = gather_new(opts.budget, now_ns())
+    fetch_posts(mut e, mut g, items, opts.fresh)?
+    let depth: u8 = quote_depth(e, opts)
+    complete_graph(mut e, mut g, items, depth)?
+    let index: PostIndex = PostIndex.of_posts(g.posts, e.key)
+    let absent: Vec<str> = items.filter({ id => !index.contains(id) })
+    if absent.len() > 0 {
+        let names: str = std.text.join(absent, ", ")
+        if absent.len() == items.len() {
+            fail EngineError.Unavailable { what: "post $names", message: tally_problem(g.tally, "no such post") }
+        }
+        tally_warn(mut g.tally, "not found: $names")
+    }
+    finish_feed(e.key, move g, std.text.join(items, ","), items, [], .None)
+}
+
+/// The problems noted so far, or `otherwise` when there were none.
+priv fn tally_problem(t: Tally, otherwise: str) -> str {
+    if t.warnings.is_empty() { otherwise.clone() } else { std.text.join(t.warnings, "; ") }
+}

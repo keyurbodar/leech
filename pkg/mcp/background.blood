@@ -1,0 +1,53 @@
+/// Runs due schedules between messages, on the serving loop that owns the engine.
+namespace leech.mcp
+
+/// The schedules one server runs, if any.
+pub struct Background {
+    priv scheduler: Option<leech.automation.Scheduler>
+}
+
+/// Prepares the schedules in `cfg`. A bad schedule is reported on stderr and turns scheduling
+/// off, so a typo in the config does not take the tools down with it.
+pub fn Background.start(cfg: leech.config_store.LeechConfig) -> Background needs { std.sys.Clock, std.sys.Stdio } {
+    if !cfg.mcp.run_scheduler || cfg.schedules.is_empty() { return Background { scheduler: .None } }
+    try {
+        Background { scheduler: .Some(leech.automation.Scheduler.new(cfg.schedules, std.sys.Clock.wall().ns)?) }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("leech mcp: schedules are off: $e")
+            Background { scheduler: .None }
+        },
+    }
+}
+
+/// Runs whatever is due now and returns its events. Script logs and failures go to stderr.
+pub fn Background.tick(mut b: Background, mut engine: leech.engine.Engine) -> Vec<leech.automation.AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    // Taken out for the run, then put back.
+    let taken: Option<leech.automation.Scheduler> = std.mem.replace<Option<leech.automation.Scheduler>>(mut b.scheduler, .None)
+    match move taken {
+        .None => [],
+        .Some(scheduler) => {
+            let s: leech.automation.Scheduler = move scheduler
+            let events: Vec<leech.automation.AutomationEvent> = run_due_jobs(mut s, mut engine)
+            b.scheduler = .Some(move s)
+            events
+        },
+    }
+}
+
+priv fn run_due_jobs(mut s: leech.automation.Scheduler, mut engine: leech.engine.Engine) -> Vec<leech.automation.AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let now: i64 = std.sys.Clock.wall().ns
+    let .Some(due) = s.next_due_ns() else { return [] }
+    if due > now { return [] }
+    let events: Vec<leech.automation.AutomationEvent> = s.run_due(mut engine, now)
+    for line in s.take_logs() { std.sys.Stdio.eprintln("leech schedule $line") }
+    for v in s.views() {
+        if v.last_run_ns != Option.Some(now) { continue }
+        if v.last_error is .Some(e) { std.sys.Stdio.eprintln("leech schedule ${v.name} failed: $e") }
+    }
+    events
+}

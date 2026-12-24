@@ -1,0 +1,38 @@
+/// Benchmarks for the pure paths of `leech.registry`: URL building and catalog parsing.
+namespace leech.registry
+
+// The size of a real timeline operation: about 40 switches, a third of them off.
+priv fn sample_spec() -> OpSpec {
+    let features: str = "{"
+    for i in 0u64..40 { push_flag(mut features, "responsive_web_sample_switch_${i}_enabled", i % 3 != 0) }
+    features.push("}")
+    OpSpec {
+        op_name: "UserTweets",
+        query_id: "mN2hRhHZqFTDnh7vOo1O7A",
+        method: "GET",
+        features_json: features,
+        field_toggles_json: "{\"withArticlePlainText\":true}",
+    }
+}
+
+pub fn bench_build_compact_url(mut b: std.perf.Bencher) -> u64 {
+    let spec = sample_spec()
+    let n: u64 = 0
+    while b.step() { n = build_graphql_url(spec, "{\"userId\":\"33836629\",\"count\":20}", true).len() }
+    n
+}
+
+pub fn bench_parse_graphql_doc_500_ops(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = "["
+    for i in 0u64..500 {
+        if i > 0 { doc.push(",") }
+        doc.push("{\"exports\":{\"queryId\":\"q$i\",\"operationName\":\"Op$i\",\"operationType\":\"query\",\"metadata\":{\"featureSwitches\":[\"a\",\"b\"],\"fieldToggles\":[],\"featureSwitch\":{\"a\":{\"value\":\"true\"},\"b\":{\"value\":\"false\"}}}}}")
+    }
+    doc.push("]")
+    let n: u64 = 0
+    while b.step() {
+        if (try parse_graphql_doc(doc)) is .Ok(ops) { n = ops.len() }
+    }
+    assert n == 500
+    n
+}

@@ -1,0 +1,11 @@
+/// `leech.mcp`: the Model Context Protocol surface of leech.
+///
+/// - `protocol.blood`: protocol constants, the six-tool catalogue, resource URIs.
+/// - `plan.blood`: turns untrusted tool arguments into a typed [[Action]] (pure).
+/// - `session.blood`: the `jsonrpc.Handler` behind every transport (pure).
+/// - `dispatch.blood`: runs planned actions on the engine, then answers through the session.
+/// - `background.blood`: runs due schedules between messages.
+/// - `events.blood`: server-initiated notifications.
+/// - `stdio.blood` / `http.blood`: the two transports.
+/// - `format.blood`: token-efficient Markdown shared with the CLI.
+namespace leech.mcp

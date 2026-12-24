@@ -1,0 +1,73 @@
+namespace leech.parser
+
+priv const ARTICLE_MARKDOWN: str = r##"# Title
+
+A **bold** [link](https://example.com/a%28b%29)
+
+## Two
+
+### Three
+
+> Quoted
+
+- dot
+1. one
+2. two
+
+```
+let x = 1
+x
+```
+
+![Pic](https://pbs.twimg.com/one.jpg)
+
+[![](https://pbs.twimg.com/p.jpg)](https://video.twimg.com/hi.mp4)
+
+> [Embedded post](https://x.com/i/status/777)
+
+| a | b |
+
+---"##
+
+test "an article renders the same from both entityMap shapes" {
+    for map in [ENTITY_OBJECT, ENTITY_ARRAY] {
+        let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+            parse_tweet_result(json_result(json_tweet("800", "read", "", json_article(map))), "web", NOW)?
+        let .Some(p) = focal else { assert false; return }
+        let .Some(a) = p.article else { assert false; return }
+        assert a.id == "900" && a.title == "On Parsing" && a.preview_text == "Short"
+        assert a.cover_image_url == .Some("https://pbs.twimg.com/cover.jpg") && a.is_full_content
+        assert a.markdown == ARTICLE_MARKDOWN
+    }
+}
+
+test "an article without blocks is only a preview" {
+    let doc: std.json.Doc = std.json.Doc.parse(r#"{"rest_id":"1","title":"T","preview_text":"P"}"#)?
+    let a: leech.model.Article = parse_article(doc.root())
+    assert a.preview_text == "P" && a.markdown.is_empty() && !a.is_full_content
+}
+
+priv fn inline_md(text: str, styles: str) -> str fails { std.json.Bad } {
+    let body: str = r#"{"content":{"entityMap":[],"blocks":[{"type":"unstyled","text":""#
+    body.push(text)
+    body.push(r#"","entityRanges":[],"inlineStyleRanges":["#)
+    body.push(styles)
+    body.push("]}]}}")
+    let doc: std.json.Doc = std.json.Doc.parse(body)?
+    parse_article(doc.root()).markdown
+}
+
+test "style ranges count code points, nest, and ignore bad bounds" {
+    assert inline_md("é😀ab", r#"{"offset":2,"length":1,"style":"BOLD"}"#)? == "é😀**a**b"
+    // Five UTF-16 units over four code points: a whole-block style.
+    assert inline_md("é😀ab", r#"{"offset":0,"length":5,"style":"Italic"}"#)? == "*é😀ab*"
+    assert inline_md("one two", r#"{"offset":0,"length":7,"style":"Bold"},{"offset":4,"length":3,"style":"Italic"}"#)? == "**one** ***two***"
+    assert inline_md("a b", r#"{"offset":0,"length":2,"style":"Bold"}"#)? == "**a** b"
+    for bad in [
+        r#"{"offset":9,"length":1,"style":"Bold"}"#, r#"{"offset":1,"length":99,"style":"Bold"}"#,
+        r#"{"offset":18446744073709551615,"length":18446744073709551615,"style":"Bold"}"#,
+        r#"{"offset":-1,"length":1,"style":"Nope"}"#, r#"{"style":"Bold"}"#, "null", "7",
+    ] {
+        assert inline_md("abc", bad)? == "abc"
+    }
+}

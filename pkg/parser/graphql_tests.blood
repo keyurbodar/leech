@@ -1,0 +1,216 @@
+namespace leech.parser
+
+test "a single post keeps its metrics, author and expanded text" {
+    let body: str = json_result(json_tweet("100", "a &amp; b https://t.co/aaa https://t.co/pic",
+        r##","entities":{"urls":[{"url":"https://t.co/aaa","expanded_url":"https://example.com/"}],"hashtags":[{"text":"blood"}],"user_mentions":[{"screen_name":"bob"}],"media":[{"url":"https://t.co/pic"}]}"##, ""))
+    let (focal, others, users): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(body, "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    assert p.id == "100" && p.author_id == "42" && p.author_handle == "alice"
+    assert p.text == "a & b https://example.com/"
+    assert p.created_at_epoch == 1539202764
+    assert p.metrics.likes == 3 && p.metrics.views == .Some(1234)
+    assert p.urls == ["https://example.com/"] && p.hashtags == ["blood"] && p.mentions == ["bob"]
+    assert p.source_tier == "web" && p.fetched_at_ns == NOW && p.status is .Available
+    assert others.is_empty() && users.len() == 1 && users[0].verified
+}
+
+test "a long post uses its note text and entity set" {
+    let body: str = json_result(json_tweet("101", "cut off", "",
+        r##","note_tweet":{"note_tweet_results":{"result":{"text":"the whole story https://t.co/n","entity_set":{"urls":[{"url":"https://t.co/n","expanded_url":"https://n.example/"}],"hashtags":[{"text":"long"}],"user_mentions":[]}}}}"##))
+    let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(body, "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    assert p.text == "the whole story https://n.example/"
+    assert p.hashtags == ["long"]
+}
+
+test "a visibility wrapper keeps the card beside the inner post" {
+    let body: str = r#"{"__typename":"TweetWithVisibilityResults","card":{"legacy":{"name":"summary","binding_values":[{"key":"card_url","value":{"string_value":"https://t.co/c"}},{"key":"title","value":{"string_value":"Card"}},{"key":"vanity_url","value":{"string_value":"example.com"}},{"key":"thumbnail_image","value":{"image_value":{"url":"https://pbs.twimg.com/c.jpg"}}}]}},"tweet":"#
+    body.push(json_tweet("102", "look", r#","entities":{"urls":[{"url":"https://t.co/c","expanded_url":"https://example.com/c"}]}"#, ""))
+    body.push("}")
+    let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(json_result(body), "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    let .Some(card) = p.card else { assert false; return }
+    assert card.url == "https://example.com/c" && card.title == .Some("Card")
+    assert card.domain == .Some("example.com") && card.image_url == .Some("https://pbs.twimg.com/c.jpg")
+}
+
+test "polls flatten their choices" {
+    let body: str = json_result(json_tweet("103", "vote", "",
+        r#","card":{"legacy":{"name":"poll2choice_text_only","binding_values":[{"key":"choice1_label","value":{"string_value":"Yes"}},{"key":"choice1_count","value":{"string_value":"30"}},{"key":"choice2_label","value":{"string_value":"No"}},{"key":"choice2_count","value":{"string_value":"12"}},{"key":"end_datetime_utc","value":{"string_value":"2026-01-01T00:00:00Z"}}]}}"#))
+    let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(body, "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    let .Some(poll) = p.poll else { assert false; return }
+    assert poll.total_votes == 42 && poll.choices.len() == 2
+    assert poll.choices[1].label == "No" && poll.choices[1].votes == 12
+    assert poll.ends_at == .Some("2026-01-01T00:00:00Z") && p.card is .None
+}
+
+test "a unified card adds its media and destination" {
+    let body: str = json_result(json_tweet("104", "ad", "",
+        r#","card":{"legacy":{"name":"unified_card","binding_values":[{"key":"unified_card","value":{"string_value":"{\"media_entities\":{\"m\":{\"id_str\":\"9\",\"type\":\"photo\",\"media_url_https\":\"https://pbs.twimg.com/u.jpg\"}},\"destination_objects\":{\"b\":{\"data\":{\"url_data\":{\"url\":\"https://shop.example/\",\"vanity\":\"shop.example\"}}}},\"component_objects\":{\"d\":{\"data\":{\"title\":{\"content\":\"Shop\"}}}}}"}}]}}"#))
+    let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(body, "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    let .Some(card) = p.card else { assert false; return }
+    assert p.media.len() == 1 && p.media[0].id == "9"
+    assert card.url == "https://shop.example/" && card.title == .Some("Shop")
+}
+
+test "video takes the highest-bitrate MP4" {
+    let body: str = json_result(json_tweet("105", "clip",
+        r#","extended_entities":{"media":[{"id_str":"5","type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","ext_alt_text":"A cat","original_info":{"width":1280,"height":720},"video_info":{"duration_millis":9500,"variants":[{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/a.m3u8"},{"content_type":"video/mp4","bitrate":256000,"url":"https://video.twimg.com/lo.mp4"},{"content_type":"video/mp4","bitrate":2176000,"url":"https://video.twimg.com/hi.mp4"},{"content_type":"video/mp4","bitrate":832000,"url":"https://video.twimg.com/mid.mp4"}]}}]}"#, ""))
+    let (focal, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(body, "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    assert p.media.len() == 1
+    assert p.media[0] == leech.model.Media {
+        id: "5",
+        kind: .Video,
+        url: "https://video.twimg.com/hi.mp4",
+        alt_text: .Some("A cat"),
+        width: 1280,
+        height: 720,
+        duration_ms: .Some(9500),
+    }
+}
+
+test "retweets link to the original under both result spellings" {
+    for key in ["retweeted_status_result", "retweeted_status_results"] {
+        let legacy: str = ",\"$key\":{\"result\":"
+        legacy.push(json_tweet("200", "the full original text", "", ""))
+        legacy.push("}")
+        let (focal, others, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+            parse_tweet_result(json_result(json_tweet("201", "RT @alice: the full ori…", legacy, "")), "web", NOW)?
+        let .Some(p) = focal else { assert false; return }
+        assert p.is_retweet && p.retweeted_id == .Some("200")
+        assert p.text == "RT @alice: the full original text"
+        assert others.len() == 1 && others[0].id == "200" && !others[0].is_retweet
+    }
+}
+
+test "quotes are followed two deep and then marked as truncated" {
+    let third: str = json_tweet("303", "third", r#","quoted_status_id_str":"304""#, "")
+    let q2: str = ",\"quoted_tweet_results\":{\"result\":"
+    q2.push(third)
+    q2.push("}")
+    let second: str = json_tweet("302", "second", r#","quoted_status_id_str":"303""#, q2)
+    let q1: str = ",\"quoted_status_result\":{\"result\":"
+    q1.push(second)
+    q1.push("}")
+    let (focal, others, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(json_result(json_tweet("301", "first", "", q1)), "web", NOW)?
+    let .Some(p) = focal else { assert false; return }
+    assert p.quoted_id == .Some("302") && !p.quote_truncated_at_max_depth
+    assert others.len() == 2
+    let mid: leech.model.Post = post_with(others, "302")
+    assert mid.quoted_id == .Some("303") && !mid.quote_truncated_at_max_depth
+    let last: leech.model.Post = post_with(others, "303")
+    assert last.quoted_id == .Some("304") && last.quote_truncated_at_max_depth
+}
+
+test "a bare quote reference below a quote marks truncation" {
+    let q1: str = ",\"quoted_status_result\":{\"result\":"
+    q1.push(json_tweet("311", "inner", "", r#","quotedRefResult":{"result":{"__typename":"Tweet","rest_id":"312"}}"#))
+    q1.push("}")
+    let (_, others, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(json_result(json_tweet("310", "outer", "", q1)), "web", NOW)?
+    let inner: leech.model.Post = post_with(others, "311")
+    assert inner.quoted_id == .Some("312") && inner.quote_truncated_at_max_depth
+}
+
+test "an empty quoted result becomes an unavailable stub" {
+    let (focal, others, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(json_result(json_tweet("320", "x", r#","quoted_status_id_str":"321""#, r#","quoted_status_result":{}"#)), "web", NOW)?
+    assert focal.is_some() && others.len() == 1
+    assert others[0].id == "321" && others[0].status is .Unavailable { .. }
+}
+
+test "missing, unavailable and batch results" {
+    let (none, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(r#"{"data":{"tweetResult":{}}}"#, "web", NOW)?
+    assert none is .None
+    let (gone, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_tweet_result(r#"{"data":{"tweetResult":{"rest_id":"7","result":{"__typename":"TweetUnavailable","reason":"Protected"}}}}"#, "web", NOW)?
+    let .Some(p) = gone else { assert false; return }
+    assert p.id == "7" && p.status == leech.model.PostStatus.Unavailable("Protected")
+
+    for key in ["tweetResult", "tweet_results"] {
+        let body: str = "{\"data\":{\"$key\":[{\"result\":"
+        body.push(json_tweet("1", "a", "", ""))
+        body.push("},{},{\"result\":")
+        body.push(json_tweet("2", "b", "", ""))
+        body.push("}]}}")
+        let (posts, users): (Vec<leech.model.Post>, Vec<leech.model.User>) = parse_tweet_batch(body, "android", NOW)?
+        assert posts.len() == 2 && posts[0].id == "1" && posts[1].id == "2" && users.len() == 1
+    }
+}
+
+test "a pinned post that also appears chronologically is listed once and stays pinned" {
+    let pin: str = r#"{"type":"TimelinePinEntry","entry":"#
+    pin.push(json_entry("500", json_tweet("500", "pinned", "", "")))
+    pin.push("}")
+    let entries: str = json_entry("501", json_tweet("501", "newer", "", ""))
+    entries.push(",")
+    entries.push(json_entry("500", json_tweet("500", "pinned", "", "")))
+    entries.push(r#",{"entryId":"cursor-top-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Top","value":"TOP"}},{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"BOT"}}"#)
+    // The pin comes last here and still leads the page.
+    let steps: str = json_add_entries(entries)
+    steps.push(",")
+    steps.push(pin)
+    let page: ParsedTimeline = parse_timeline(json_timeline(steps), "web", NOW)?
+    assert page.item_ids == ["500", "501"] && page.posts.len() == 2
+    assert page.pinned_id == .Some("500")
+    assert post_with(page.posts, "500").is_pinned && !post_with(page.posts, "501").is_pinned
+    assert page.top_cursor == .Some("TOP") && page.bottom_cursor == .Some("BOT")
+}
+
+test "iOS entries, replaced cursors and show-more cursors" {
+    let steps: str = r#"{"__typename":"TimelineAddEntries","entries":[{"entryId":"tweet-600","content":{"__typename":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":"#
+    steps.push(json_tweet("600", "ios", "", ""))
+    steps.push(r#"}}}},{"entryId":"cursor-showmorethreads-1","content":{"itemContent":{"__typename":"TimelineTimelineCursor","cursorType":"ShowMoreThreads","value":"MORE"}}},{"entryId":"cursor-bottom-0","content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"OLD"}}]},{"__typename":"TimelineReplaceEntry","entry":{"entryId":"cursor-bottom-0","content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"NEW"}}}"#)
+    let page: ParsedTimeline = parse_timeline(json_timeline(steps), "ios", NOW)?
+    assert page.item_ids == ["600"]
+    assert page.bottom_cursor == .Some("NEW") && page.show_more_cursors == ["MORE"]
+}
+
+test "conversation modules, tombstones and promoted posts" {
+    let entries: str = r#"{"entryId":"tweet-700","content":{"itemContent":{"tweet_results":{"result":{"__typename":"TweetTombstone","tombstone":{"text":{"text":"This Post was deleted"}}}}}}},{"entryId":"conversationthread-701","content":{"entryType":"TimelineTimelineModule","items":[{"entryId":"conversationthread-701-tweet-701","item":{"itemContent":{"tweet_results":{"result":"#
+    entries.push(json_tweet("701", "reply", r#","in_reply_to_status_id_str":"700","in_reply_to_user_id_str":"9""#, ""))
+    entries.push(r#"}}}},{"entryId":"conversationthread-701-cursor-showmore-1","item":{"itemContent":{"cursorType":"ShowMore","value":"SM"}}}]}},{"entryId":"promoted-tweet-702","content":{"itemContent":{"promotedMetadata":{},"tweet_results":{"result":"#)
+    entries.push(json_tweet("702", "buy", "", ""))
+    entries.push("}}}}")
+    let page: ParsedTimeline = parse_timeline(json_timeline(json_add_entries(entries)), "web", NOW)?
+    assert page.item_ids == ["700", "701"] && page.posts.len() == 2
+    assert post_with(page.posts, "700").status == leech.model.PostStatus.Tombstone("This Post was deleted")
+    assert post_with(page.posts, "701").in_reply_to_id == .Some("700")
+    assert page.show_more_cursors == ["SM"]
+}
+
+test "users parse in the legacy and split shapes" {
+    let split: str = r#"{"data":{"user":{"result":{"__typename":"User","rest_id":"8","core":{"screen_name":"new","name":"New","created_at":"Wed Oct 10 20:19:24 +0000 2018"},"avatar":{"image_url":"https://pbs.twimg.com/a.jpg"},"profile_bio":{"description":"see https://t.co/b","entities":{"description":{"urls":[{"url":"https://t.co/b","expanded_url":"https://b.example/"}]},"url":{"urls":[{"expanded_url":"https://site.example/"}]}}},"location":{"location":"Oslo"},"relationship_counts":{"followers":11,"following":12},"tweet_counts":{"tweets":13},"verification":{"is_blue_verified":true}}}}}"#
+    let .Some(u) = parse_user_result(split, NOW)? else { assert false; return }
+    assert u.id == "8" && u.handle == "new" && u.name == "New" && u.bio == "see https://b.example/"
+    assert u.avatar_url == .Some("https://pbs.twimg.com/a.jpg") && u.location == .Some("Oslo")
+    assert u.website == .Some("https://site.example/") && u.verified
+    assert u.followers_count == 11 && u.following_count == 12 && u.posts_count == 13
+
+    let batch: str = r#"{"data":{"users":[{"result":"#
+    batch.push(json_user("1", "one"))
+    batch.push(r#"},{"result":{"__typename":"UserUnavailable"}},{"result":"#)
+    batch.push(json_user("2", "two"))
+    batch.push("}]}}")
+    let users: Vec<leech.model.User> = parse_users_batch(batch, NOW)?
+    assert users.len() == 2 && users[1].handle == "two" && users[1].followers_count == 10
+}
+
+test "API errors surface when a response has no data" {
+    let body: str = r#"{"errors":[{"message":"Rate limit exceeded","code":88}]}"#
+    let want: ParseError = ParseError.Api { code: 88, message: "Rate limit exceeded" }
+    assert (try parse_timeline(body, "web", NOW)) is .Err(e) && e == want
+    assert (try parse_tweet_result(body, "web", NOW)) is .Err(e) && e == want
+    assert (try parse_users_batch(body, NOW)) is .Err(e) && e == want
+}

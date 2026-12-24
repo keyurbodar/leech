@@ -1,0 +1,200 @@
+namespace leech.model
+
+// Canonical, zero-bloat data models shared across all Leech packages
+// (parser, store, pool, engine, automation, CLI, MCP).
+
+@derive(Eq, Show, std.Json)
+pub enum MediaKind {
+    Photo,
+    Video,
+    AnimatedGif,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Media {
+    pub id: str
+    pub kind: MediaKind
+    pub url: str
+    pub alt_text: Option<str>
+    pub width: u32
+    pub height: u32
+    pub duration_ms: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PollChoice {
+    pub label: str
+    pub votes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Poll {
+    pub choices: Vec<PollChoice>
+    pub ends_at: Option<str>
+    pub total_votes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LinkCard {
+    pub url: str
+    pub title: Option<str>
+    pub description: Option<str>
+    pub domain: Option<str>
+    pub image_url: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Article {
+    pub id: str
+    pub title: str
+    pub preview_text: str
+    pub markdown: str
+    pub cover_image_url: Option<str>
+    pub is_full_content: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    pub likes: u64
+    pub retweets: u64
+    pub replies: u64
+    pub quotes: u64
+    pub bookmarks: u64
+    pub views: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct User {
+    pub id: str
+    pub handle: str
+    pub name: str
+    pub bio: str
+    pub avatar_url: Option<str>
+    pub banner_url: Option<str>
+    pub location: Option<str>
+    pub website: Option<str>
+    pub verified: bool
+    pub followers_count: u64
+    pub following_count: u64
+    pub posts_count: u64
+    pub created_at: str
+    pub fetched_at_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PostStatus {
+    Available,
+    Tombstone { reason: str },
+    Unavailable { reason: str },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Post {
+    pub id: str
+    pub author_id: str
+    pub author_handle: str
+    pub author_name: str
+    pub text: str
+    pub created_at: str
+    pub created_at_epoch: i64
+    pub lang: Option<str>
+    pub conversation_id: str
+    pub in_reply_to_id: Option<str>
+    pub in_reply_to_user_id: Option<str>
+    pub is_pinned: bool
+    pub is_retweet: bool
+    pub retweeted_id: Option<str>
+    pub quoted_id: Option<str>
+    pub quote_truncated_at_max_depth: bool
+    pub status: PostStatus
+    pub metrics: Metrics
+    pub media: Vec<Media>
+    pub urls: Vec<str>
+    pub hashtags: Vec<str>
+    pub mentions: Vec<str>
+    pub article: Option<Article>
+    pub poll: Option<Poll>
+    pub card: Option<LinkCard>
+    pub source_tier: str
+    pub fetched_at_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ThreadView {
+    pub root_id: str
+    pub focal_id: str
+    pub post_ids: Vec<str>
+    pub has_more_above: bool
+    pub has_more_below: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedMeta {
+    pub target: str
+    pub next_cursor: Option<str>
+    pub prev_cursor: Option<str>
+    pub newest_id: Option<str>
+    pub oldest_id: Option<str>
+    pub api_calls_used: u32
+    pub cache_hits: u32
+    pub source_tiers: Vec<str>
+    pub partial: bool
+    pub warning: Option<str>
+}
+
+/// Deduplicated entity graph returned by Engine, CLI JSON, and MCP tools.
+@derive(Eq, Show, std.Json)
+pub struct FeedResult {
+    pub item_ids: Vec<str>
+    pub posts: Vec<Post>
+    pub users: Vec<User>
+    pub threads: Vec<ThreadView>
+    pub meta: FeedMeta
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TaskLane {
+    Read,
+    Bulk,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ClientFamily {
+    Web,
+    Ios,
+    Android,
+    Guest,
+    FxTwitter,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CookieAccount {
+    pub id: str
+    pub auth_token: str
+    pub ct0: str
+    pub tasks: Vec<str>
+    pub labels: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PoolStatusView {
+    pub total_accounts: u64
+    pub healthy_accounts: u64
+    pub degraded_accounts: u64
+    pub challenged_accounts: u64
+    pub dead_accounts: u64
+    pub cached_posts: u64
+    pub cached_users: u64
+    pub registry_ops: u64
+}
+
+pub fn empty_metrics() -> Metrics {
+    Metrics {
+        likes: 0,
+        retweets: 0,
+        replies: 0,
+        quotes: 0,
+        bookmarks: 0,
+        views: .None,
+    }
+}

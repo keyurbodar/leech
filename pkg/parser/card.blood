@@ -1,0 +1,189 @@
+/// Cards: polls, link previews, players, broadcasts and unified (JSON-in-a-string) cards.
+namespace leech.parser
+
+priv const CARD_IMAGE_KEYS: [str; 13] = [
+    "summary_photo_image_large", "photo_image_full_size_large", "summary_photo_image",
+    "photo_image_full_size", "summary_photo_image_x_large", "photo_image_full_size_x_large",
+    "thumbnail_image_large", "thumbnail_image", "thumbnail_image_original",
+    "summary_photo_image_original", "photo_image_full_size_original", "player_image_large",
+    "broadcast_thumbnail_large",
+]
+
+/// What a card adds to its post.
+priv struct CardParts {
+    pub poll: Option<leech.model.Poll>
+    pub link: Option<leech.model.LinkCard>
+    pub media: Vec<leech.model.Media>
+}
+
+priv fn empty_card() -> CardParts {
+    CardParts { poll: .None, link: .None, media: [] }
+}
+
+priv fn card_str(values: std.json.DocNode, key: str) -> Option<str> {
+    if values.is_object() {
+        let .Some(v) = js_obj(values, key) else { return .None }
+        return js_str(v, "string_value")
+    }
+    let it: std.json.DocElems = values.elems()
+    while it.next(values) is .Some(pair) {
+        if js_str_is(pair, "key", key) {
+            if js_obj(pair, "value") is .Some(v) { return js_str(v, "string_value") }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn card_count(values: std.json.DocNode, key: str) -> u64 {
+    if values.is_object() {
+        let .Some(v) = js_obj(values, key) else { return 0 }
+        return js_count(v, "string_value") ?? 0
+    }
+    let it: std.json.DocElems = values.elems()
+    while it.next(values) is .Some(pair) {
+        if js_str_is(pair, "key", key) {
+            if js_obj(pair, "value") is .Some(v) { return js_count(v, "string_value") ?? 0 }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn card_first_str(values: std.json.DocNode, keys: [str]) -> Option<str> {
+    for i in 0..keys.len() {
+        let found: Option<str> = card_str(values, keys[i])
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn card_image(values: std.json.DocNode) -> Option<str> {
+    for i in 0..CARD_IMAGE_KEYS.len() {
+        let key: str = CARD_IMAGE_KEYS[i]
+        if values.is_object() {
+            if js_obj(values, key) is .Some(v) {
+                let url: Option<str> = js_sub_str(v, "image_value", "url")
+                if url.is_some() { return url }
+            }
+        } else {
+            let it: std.json.DocElems = values.elems()
+            while it.next(values) is .Some(pair) {
+                if js_str_is(pair, "key", key) {
+                    if js_obj(pair, "value") is .Some(v) {
+                        let url: Option<str> = js_sub_str(v, "image_value", "url")
+                        if url.is_some() { return url }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A `card` or `tweet_card` node. `links` resolves the card's `t.co` URL.
+priv fn parse_card(card: std.json.DocNode, links: [TcoLink]) -> CardParts {
+    let body: std.json.DocNode = match js_obj(card, "legacy") { .Some(x) => x, .None => card }
+    let .Some(values) = body.get("binding_values") else { return empty_card() }
+    let poll: Option<leech.model.Poll> = card_poll(values)
+    if poll.is_some() { return CardParts { poll: poll, link: .None, media: [] } }
+    if card_str(values, "unified_card") is .Some(text) { return parse_unified_card(text, links) }
+    CardParts { poll: .None, link: card_link(body, values, links), media: [] }
+}
+
+priv fn card_poll(values: std.json.DocNode) -> Option<leech.model.Poll> {
+    let choices: Vec<leech.model.PollChoice> = []
+    let total: u64 = 0
+    for i in 1u64..5u64 {
+        let .Some(label) = card_str(values, "choice${i}_label") else { continue }
+        let votes: u64 = card_count(values, "choice${i}_count")
+        total = total.saturating_add(votes)
+        choices.push(leech.model.PollChoice { label: label, votes: votes })
+    }
+    if choices.is_empty() { return .None }
+    .Some(leech.model.Poll {
+        choices: choices,
+        ends_at: card_str(values, "end_datetime_utc"),
+        total_votes: total,
+    })
+}
+
+priv fn card_link(body: std.json.DocNode, values: std.json.DocNode, links: [TcoLink]) -> Option<leech.model.LinkCard> {
+    let bound: Option<str> = card_first_str(values, ["card_url", "broadcast_url", "player_url"])
+    let .Some(raw) = either_str(move bound, js_str(body, "url")) else { return .None }
+    let url: str = resolve_link(raw, links)
+    // `card://` names an internal card, not a page.
+    if !url.starts_with("http") { return .None }
+    .Some(leech.model.LinkCard {
+        url: url,
+        title: card_first_str(values, ["title", "broadcast_title"]),
+        description: card_str(values, "description"),
+        domain: card_first_str(values, ["domain", "vanity_url"]),
+        image_url: card_image(values),
+    })
+}
+
+/// The JSON document inside a `unified_card` binding. An unreadable one adds nothing.
+priv fn parse_unified_card(text: str, links: [TcoLink]) -> CardParts {
+    try {
+        let doc: std.json.Doc = js_doc(text)?
+        unified_parts(doc.root(), links)
+    } catch {
+        ParseError.InvalidJson { .. } | ParseError.MissingData { .. } | ParseError.Api { .. } => empty_card(),
+    }
+}
+
+priv fn unified_parts(root: std.json.DocNode, links: [TcoLink]) -> CardParts {
+    let media: Vec<leech.model.Media> = []
+    let image: Option<str> = .None
+    if js_obj(root, "media_entities") is .Some(all) {
+        let it: std.json.DocFields = all.fields()
+        while it.next(all) is .Some(f) {
+            if image.is_none() { image = js_first_str(f.value, ["media_url_https", "media_url"]) }
+            if parse_media(f.value) is .Some(m) { push_media(mut media, m.clone()) }
+        }
+    }
+    CardParts { poll: .None, link: unified_link(root, links, move image), media: media }
+}
+
+priv fn unified_link(root: std.json.DocNode, links: [TcoLink], move image: Option<str>) -> Option<leech.model.LinkCard> {
+    let .Some(dests) = js_obj(root, "destination_objects") else { return .None }
+    let url: Option<str> = .None
+    let domain: Option<str> = .None
+    let it: std.json.DocFields = dests.fields()
+    while it.next(dests) is .Some(f) {
+        if url.is_some() { break }
+        if f.value.get("data") is .Some(data) {
+            if data.get("url_data") is .Some(d) {
+                url = js_str(d, "url")
+                domain = js_str(d, "vanity")
+            }
+        }
+    }
+    let .Some(raw) = url else { return .None }
+    .Some(leech.model.LinkCard {
+        url: resolve_link(raw, links),
+        title: unified_label(root, "title"),
+        description: unified_label(root, "subtitle"),
+        domain: domain,
+        image_url: image,
+    })
+}
+
+/// The first component's `data.<key>.content`.
+priv fn unified_label(root: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(parts) = js_obj(root, "component_objects") else { return .None }
+    let it: std.json.DocFields = parts.fields()
+    while it.next(parts) is .Some(f) {
+        if f.value.get("data") is .Some(data) {
+            if data.get(key) is .Some(k) {
+                if k.get("content") is .Some(v) {
+                    let s: Option<str> = js_as_str(v)
+                    if s.is_some() { return s }
+                }
+            }
+        }
+    }
+    .None
+}

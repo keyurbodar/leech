@@ -1,0 +1,297 @@
+/// The X operations the engine calls, their variables, and which tiers can answer each read.
+namespace leech.engine
+
+/// Bounds on the `count` variable. X answers some timelines with nothing below 20.
+priv const MIN_COUNT: u64 = 20
+priv const MAX_COUNT: u64 = 100
+
+/// One GraphQL operation with its variables.
+@derive(Eq)
+priv struct XOp {
+    priv name: str
+    priv family: leech.model.ClientFamily
+    priv variables: str
+}
+
+/// One FxTwitter call.
+@derive(Eq)
+priv enum FxCall {
+    Status { id: str },
+    Thread { id: str },
+    Profile { handle: str },
+    Statuses { handle: str, count: u32, cursor: Option<str> },
+    Search { query: str, feed: str, count: u32, cursor: Option<str> },
+}
+
+/// One way to answer a read.
+@derive(Eq)
+priv enum Step {
+    Guest { op: XOp },
+    Cookie { op: XOp },
+    Fx { call: FxCall },
+}
+
+/// The `source_tier` that posts fetched by `step` carry.
+priv fn step_tier(step: Step) -> str {
+    match step {
+        .Guest { .. } => "guest",
+        .Cookie { op } => match op.family {
+            .Ios => "ios",
+            .Android => "android",
+            _ => "web",
+        },
+        .Fx { .. } => "fxtwitter",
+    }
+}
+
+/// The steps for one read, in the order `[fallback] order` gives. Without
+/// `allow_multi_client_buckets` only the first cookie operation is used.
+priv fn plan_steps(
+    cfg: leech.config_store.FallbackConfig,
+    guest: Option<XOp>,
+    cookie: [XOp],
+    fx: Option<FxCall>,
+) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for tier in cfg.order {
+        if tier == "guest" {
+            if guest is .Some(op) { out.push(Step.Guest { op: op.clone() }) }
+        } else if tier == "pool" {
+            for i in 0..cookie.len() {
+                if i > 0 && !cfg.allow_multi_client_buckets { break }
+                out.push(Step.Cookie { op: cookie[i].clone() })
+            }
+        } else if tier == "fxtwitter" {
+            if fx is .Some(call) { out.push(Step.Fx { call: call.clone() }) }
+        }
+    }
+    out
+}
+
+// ---- cursors ----
+
+/// The tier name of a cursor that points into a saved [[Snapshot]] rather than at a page of X's.
+priv const CACHE_TIER: str = "cache"
+
+/// Where to continue, and who understands it. X's web and mobile cursors and FxTwitter's are not
+/// interchangeable, so a cursor is only ever sent back to the tier that issued it. For the tier
+/// `cache`, `value` is the id of the last post already shown.
+@derive(Eq)
+priv struct PageCursor {
+    priv tier: str
+    priv value: str
+}
+
+/// The text form callers see: `tier|value`.
+priv fn page_cursor_encode(c: PageCursor) -> str { "${c.tier}|${c.value}" }
+
+/// Reads [[PageCursor.encode]]. A cursor without a tier is taken to be X's own web cursor.
+priv fn page_cursor_decode(text: str) -> PageCursor fails { EngineError } {
+    if text.is_empty() { fail EngineError.BadCursor { cursor: "" } }
+    let at: u64 = text.find("|") ?? text.len()
+    if at == text.len() { return PageCursor { tier: "web", value: text.clone() } }
+    let tier: str = text[0..at].clone()
+    let value: str = text[at + 1..text.len()].clone()
+    let known: Vec<str> = ["web", "ios", "android", "fxtwitter", CACHE_TIER]
+    if !known.contains(tier) || value.is_empty() { fail EngineError.BadCursor { cursor: text.clone() } }
+    PageCursor { tier, value }
+}
+
+/// [[PageCursor.decode]] for a cursor this package saved. One it cannot read ends the feed.
+priv fn saved_cursor(text: Option<str>) -> Option<PageCursor> {
+    let .Some(t) = text else { return .None }
+    match (try page_cursor_decode(t)) {
+        .Ok(c) => Option.Some(c),
+        .Err(_) => .None,
+    }
+}
+
+/// Keeps only the steps that understand `cursor`.
+priv fn keep_cursor_tier(move steps: Vec<Step>, cursor: Option<PageCursor>) -> Vec<Step> {
+    let out: Vec<Step> = move steps
+    if cursor is .Some(c) { out.retain({ s => step_tier(s) == c.tier }) }
+    out
+}
+
+priv fn cursor_value(cursor: Option<PageCursor>) -> Option<str> {
+    match cursor {
+        .Some(c) => Option.Some(c.value.clone()),
+        .None => .None,
+    }
+}
+
+// ---- variables ----
+
+priv fn begin_variables() -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w
+}
+
+priv fn end_variables(move w: std.json.Writer) -> str {
+    let out: std.json.Writer = move w
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn put_flags(mut w: std.json.Writer, names: [str], on: bool) {
+    for name in names { w.field_bool(name, on) }
+}
+
+priv fn put_cursor(mut w: std.json.Writer, cursor: Option<PageCursor>) {
+    if cursor is .Some(c) { w.field_str("cursor", c.value) }
+}
+
+priv fn page_size(limit: u64) -> u64 { std.num.clamp<u64>(limit, MIN_COUNT, MAX_COUNT) }
+
+priv fn web_op(name: str, move w: std.json.Writer) -> XOp {
+    XOp { name: name.clone(), family: .Web, variables: end_variables(move w) }
+}
+
+/// One public post, readable with a guest token.
+priv fn tweet_by_id_op(id: str) -> XOp {
+    let w = begin_variables()
+    w.field_str("tweetId", id)
+    put_flags(mut w, ["withCommunity", "includePromotedContent", "withVoice"], false)
+    web_op("TweetResultByRestId", move w)
+}
+
+/// A batch of posts by id, on the web bucket and then on Android's.
+priv fn tweet_batch_ops(ids: Vec<str>) -> Vec<XOp> {
+    let w = begin_variables()
+    w.field<Vec<str>>("tweetIds", ids)
+    put_flags(mut w, ["withCommunity", "includePromotedContent", "withVoice"], false)
+    let a = begin_variables()
+    a.field<Vec<str>>("rest_ids", ids)
+    put_flags(mut a, ["includeTweetImpression", "includeEditControl", "includeCommunityTweetRelationship", "includeTweetVisibilityNudge"], true)
+    put_flags(mut a, ["includeHasBirdwatchNotes", "includeEditPerspective"], false)
+    [
+        web_op("TweetResultsByRestIds", move w),
+        XOp { name: "TweetResultsByIdsQuery", family: .Android, variables: end_variables(move a) },
+    ]
+}
+
+/// The conversation around a post, on the web bucket and then on iOS's.
+priv fn conversation_ops(id: str, cursor: Option<PageCursor>) -> Vec<XOp> {
+    let w = begin_variables()
+    w.field_str("focalTweetId", id)
+    w.field_str("rankingMode", "Relevance")
+    put_flags(mut w, ["with_rux_injections", "includePromotedContent", "withCommunity", "withQuickPromoteEligibilityTweetFields", "withVoice"], false)
+    w.field_bool("withBirdwatchNotes", true)
+    put_cursor(mut w, cursor)
+    let i = begin_variables()
+    i.field_str("focal_tweet_id", id)
+    i.field_str("ranking_mode", "Relevance")
+    i.field_str("cta_display_location", "TweetDetails")
+    i.field_str("is_member_target_user_id", "0")
+    i.field_str("referrer", "me")
+    put_flags(mut i, ["include_community_tweet_relationship", "include_grok_analysis_button", "include_is_translatable", "include_cta"], true)
+    put_flags(mut i, [
+        "include_grok_translated_bio", "include_unmention_info_override", "include_conversation_context",
+        "include_reply_device_follow", "include_is_member", "include_dm_muting", "include_community_analysis",
+        "include_live_event_post_context", "include_sports_post_context", "include_professional",
+        "include_tweet_quick_promote_eligibility", "skip_author_community_relationship",
+    ], false)
+    put_cursor(mut i, cursor)
+    [
+        web_op("TweetDetail", move w),
+        XOp { name: "ConversationTimeline", family: .Ios, variables: end_variables(move i) },
+    ]
+}
+
+/// A user's own posts, on the web bucket and then on iOS's.
+priv fn user_timeline_ops(user_id: str, count: u64, cursor: Option<PageCursor>) -> Vec<XOp> {
+    let w = begin_variables()
+    w.field_str("userId", user_id)
+    w.field_u64("count", count)
+    put_flags(mut w, ["includePromotedContent", "withQuickPromoteEligibilityTweetFields"], false)
+    w.field_bool("withVoice", true)
+    put_cursor(mut w, cursor)
+    let i = begin_variables()
+    i.field_str("rest_id", user_id)
+    i.field_u64("count", count)
+    i.field_str("is_member_target_user_id", "0")
+    put_flags(mut i, ["autoplay_enabled", "include_grok_analysis_button"], true)
+    put_flags(mut i, [
+        "include_is_translatable", "include_community_tweet_relationship", "include_grok_translated_bio",
+        "include_tweet_quick_promote_eligibility", "include_professional", "include_conversation_context",
+        "skip_author_community_relationship", "include_is_member", "include_reply_device_follow",
+        "include_unmention_info_override", "include_dm_muting", "include_can_pay", "include_community_analysis",
+        "include_live_event_post_context", "include_sports_post_context",
+    ], false)
+    put_cursor(mut i, cursor)
+    [
+        web_op("UserTweets", move w),
+        XOp { name: "ProfileTimeline", family: .Ios, variables: end_variables(move i) },
+    ]
+}
+
+priv fn list_timeline_op(list_id: str, count: u64, cursor: Option<PageCursor>) -> XOp {
+    let w = begin_variables()
+    w.field_str("listId", list_id)
+    w.field_u64("count", count)
+    put_cursor(mut w, cursor)
+    web_op("ListLatestTweetsTimeline", move w)
+}
+
+/// `HomeLatestTimeline` or `Bookmarks`.
+priv fn personal_timeline_op(name: str, count: u64, cursor: Option<PageCursor>) -> XOp {
+    let w = begin_variables()
+    w.field_u64("count", count)
+    w.field_bool("includePromotedContent", false)
+    put_cursor(mut w, cursor)
+    web_op(name, move w)
+}
+
+/// `product` is `Latest`, `Top` or `Media`.
+priv fn search_op(query: str, product: str, count: u64, cursor: Option<PageCursor>) -> XOp {
+    let w = begin_variables()
+    w.field_str("rawQuery", query)
+    w.field_u64("count", count)
+    w.field_str("querySource", "typed_query")
+    w.field_str("product", product)
+    put_cursor(mut w, cursor)
+    web_op("SearchTimeline", move w)
+}
+
+priv fn users_by_handle_op(handles: Vec<str>) -> XOp {
+    let w = begin_variables()
+    w.field<Vec<str>>("screen_names", handles)
+    web_op("UsersByScreenNames", move w)
+}
+
+priv fn users_by_id_op(ids: Vec<str>) -> XOp {
+    let w = begin_variables()
+    w.field<Vec<str>>("userIds", ids)
+    web_op("UsersByRestIds", move w)
+}
+
+// ---- mobile operations ----
+
+/// The registry learns operations from X's web bundles, which never mention the mobile apps' ones.
+/// These are the ids FxEmbed ships. When X retires one, the call falls through to the next tier.
+priv fn mobile_spec(name: str) -> Option<leech.registry.OpSpec> {
+    let query_id: str = ""
+    let features: str = IOS_FEATURES
+    if name == "ConversationTimeline" {
+        query_id = "qgk01JtTjYE-IiPJZHAM4A"
+    } else if name == "ProfileTimeline" {
+        query_id = "ES0Shq0LylCLddECXrsFFg"
+    } else if name == "TweetResultsByIdsQuery" {
+        query_id = "q8hBgBMTfE_-_bEaJoeHMQ"
+        features = ANDROID_FEATURES
+    } else {
+        return .None
+    }
+    Option.Some(leech.registry.OpSpec {
+        op_name: name.clone(),
+        query_id,
+        method: "GET",
+        features_json: features,
+        field_toggles_json: "{}",
+    })
+}
+
+// Only the switches that are on: requests leave the others out to keep URLs short.
+priv const IOS_FEATURES: str = r#"{"articles_api_enabled":true,"articles_preview_enabled":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"ios_profile_redirect_enabled":true,"ios_tweet_detail_always_load_is_translatable":true,"ios_ui_nested_quote_tweet_preview_enabled":true,"media_upload_video_editor_edited_on_x_label_enabled":true,"photo_permalink_share_enabled":true,"subscriptions_advanced_commerce_api_for_super_follow_enabled":true,"subscriptions_claims_fetch_enabled":true,"subscriptions_feature_can_gift_premium":true,"super_follow_user_subscription_enabled":true,"unified_cards_destination_url_params_enabled":true,"x_jetfuel_enable_frames_on_posts":true}"#
+priv const ANDROID_FEATURES: str = r#"{"grok_translations_community_note_translation_is_enabled":true,"longform_notetweets_inline_media_enabled":true,"super_follow_badge_privacy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"super_follow_user_api_enabled":true,"super_follow_tweet_api_enabled":true,"articles_api_enabled":true,"profile_label_improvements_pcf_label_in_profile_enabled":true,"grok_translations_community_note_auto_translation_is_enabled":true,"android_graphql_skip_api_media_color_palette":true,"creator_subscriptions_tweet_preview_api_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"tweetypie_unmention_optimization_enabled":true,"longform_notetweets_consumption_enabled":true,"subscriptions_verification_info_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"blue_business_profile_image_shape_enabled":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"immersive_video_status_linkable_timestamps":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"super_follow_exclusive_tweet_notifications_enabled":true}"#

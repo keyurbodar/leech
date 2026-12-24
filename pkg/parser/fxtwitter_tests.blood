@@ -1,0 +1,66 @@
+namespace leech.parser
+
+priv const FX_STATUS: str = r##"{"type":"status","id":"100","url":"https://x.com/alice/status/100","text":"hello #blood","created_at":"Wed Oct 10 20:19:24 +0000 2018","created_timestamp":1539202764,
+"likes":3,"reposts":2,"quotes":1,"replies":4,"views":50,"bookmarks":6,"lang":"en","replying_to":{"screen_name":"bob","status":"99"},
+"author":{"type":"profile","id":"42","screen_name":"alice","name":"Alice","avatar_url":"https://pbs.twimg.com/a.jpg","banner_url":null,"description":"bio","location":"","followers":10,"following":5,"statuses":7,"joined":"Wed Oct 10 20:19:24 +0000 2018","website":{"url":"https://a.example/"},"verification":{"verified":true}},
+"raw_text":{"text":"hello #blood","facets":[{"type":"hashtag","original":"blood"},{"type":"url","original":"https://t.co/x","replacement":"https://x.example/"},{"type":"mention","original":"bob"}]},
+"media":{"all":[{"type":"video","id":"5","url":"https://video.twimg.com/v.mp4","width":640,"height":360,"duration":9.5}]},
+"poll":{"choices":[{"label":"Yes","count":3,"percentage":75},{"label":"No","count":1,"percentage":25}],"total_votes":4,"ends_at":"2026-01-01T00:00:00Z"},
+"card":{"url":"https://x.example/","title":"X","image":{"url":"https://pbs.twimg.com/c.jpg"}},
+"quote":{"type":"tombstone","id":"98","reason":"deleted","message":"Deleted"}}"##
+
+priv fn fx_body(key: str) -> str {
+    let out: str = "{\"code\":200,\"$key\":"
+    out.push(FX_STATUS)
+    out.push("}")
+    out
+}
+
+test "an FxTwitter status maps onto a post" {
+    let (focal, others, users): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_fxtwitter_status(fx_body("status"), NOW)?
+    let .Some(p) = focal else { assert false; return }
+    assert p.id == "100" && p.author_handle == "alice" && p.created_at_epoch == 1539202764
+    assert p.metrics.retweets == 2 && p.metrics.views == .Some(50) && p.in_reply_to_id == .Some("99")
+    assert p.hashtags == ["blood"] && p.urls == ["https://x.example/"] && p.mentions == ["bob"]
+    assert p.media.len() == 1 && p.media[0].duration_ms == .Some(9500)
+    assert p.poll is .Some(poll) && poll.total_votes == 4 && poll.choices.len() == 2
+    assert p.card is .Some(card) && card.image_url == .Some("https://pbs.twimg.com/c.jpg")
+    assert p.quoted_id == .Some("98") && p.source_tier == "fxtwitter"
+    assert others.len() == 1 && others[0].status == leech.model.PostStatus.Tombstone("Deleted")
+    assert users.len() == 1 && users[0].verified && users[0].website == .Some("https://a.example/")
+    assert users[0].location is .None
+    let (v1, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_fxtwitter_status(fx_body("tweet"), NOW)?
+    assert v1.is_some()
+}
+
+test "FxTwitter threads keep their order and include the requested post" {
+    let body: str = r#"{"code":200,"thread":[{"type":"status","id":"97","text":"start"},"#
+    body.push(FX_STATUS)
+    body.push("],\"status\":")
+    body.push(FX_STATUS)
+    body.push("}")
+    let (posts, users): (Vec<leech.model.Post>, Vec<leech.model.User>) = parse_fxtwitter_thread(body, NOW)?
+    assert posts.len() == 3 && posts[0].id == "97" && posts[1].id == "100" && users.len() == 1
+}
+
+test "FxTwitter users and result pages" {
+    let user: str = r#"{"code":200,"user":{"id":"1","screen_name":"a","name":"A","followers":3}}"#
+    let .Some(u) = parse_fxtwitter_user(user, NOW)? else { assert false; return }
+    assert u.handle == "a" && u.followers_count == 3 && !u.verified
+    let body: str = r#"{"code":200,"results":[{"type":"status","id":"1","text":"a"},{"type":"thread","conversation_id":"2","statuses":[{"type":"status","id":"2","text":"b"},{"type":"status","id":"3","text":"c"}]}],"cursor":{"top":null,"bottom":"B"}}"#
+    let page: ParsedTimeline = parse_fxtwitter_statuses(body, NOW)?
+    assert page.item_ids == ["1", "2", "3"] && page.top_cursor is .None && page.bottom_cursor == .Some("B")
+}
+
+test "FxTwitter separates missing posts from failed calls" {
+    let missing: str = r#"{"code":404,"message":"NOT_FOUND","status":null}"#
+    let (none, _, _): (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) =
+        parse_fxtwitter_status(missing, NOW)?
+    assert none is .None && parse_fxtwitter_user(missing, NOW)? is .None
+    let failed: str = r#"{"code":500,"message":"API_FAIL"}"#
+    assert (try parse_fxtwitter_status(failed, NOW)) is .Err(e)
+        && e == ParseError.Api { code: 500, message: "API_FAIL" }
+    assert (try parse_fxtwitter_statuses("{}", NOW)) is .Err(_)
+}

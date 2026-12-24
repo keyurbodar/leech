@@ -1,0 +1,195 @@
+/// Renders results for the terminal and for other programs.
+namespace leech.cli
+
+/// Columns a compact line keeps for post text.
+priv const COMPACT_TEXT_BYTES: u64 = 160
+
+/// The format named in the config file. Unknown names read as Markdown.
+pub fn format_from_name(name: str) -> OutputFormat {
+    if name == "json" { return .Json }
+    if name == "ndjson" { return .Ndjson }
+    if name == "compact" { return .Compact }
+    .Markdown
+}
+
+/// `s` on one line with control characters blanked, so fetched text cannot move the cursor or
+/// restyle the terminal. Blanks U+0080..U+009F too, which some terminals treat as escapes.
+pub fn one_line(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let blank: bool = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let is_c1: bool = c == 0xc2 && i + 1 < raw.len() && raw[i + 1] < 0xa0
+        if c <= ' ' || c == 0x7f || is_c1 {
+            if !blank { out.push_byte(' ') }
+            blank = true
+            i += if is_c1 { 2 } else { 1 }
+        } else {
+            out.push_byte(c)
+            blank = false
+            i += 1
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+/// `s` without the control characters that drive a terminal. Newlines and tabs stay.
+pub fn strip_controls(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == 0xc2 && i + 1 < raw.len() && raw[i + 1] < 0xa0 {
+            i += 2
+            continue
+        }
+        if (c >= ' ' && c != 0x7f) || c == '\n' || c == '\t' { out.push_byte(c) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The first `max` bytes of `s`, cut between characters, with `…` when anything was dropped.
+pub fn truncate_text(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0..s.floor_char_boundary(max)]}…"
+}
+
+/// `1234` as `1.2k`, `5600000` as `5.6M`.
+pub fn short_count(n: u64) -> str {
+    if n < 1_000 { return "$n" }
+    if n < 1_000_000 { return "${n / 1_000}.${n % 1_000 / 100}k" }
+    "${n / 1_000_000}.${n % 1_000_000 / 100_000}M"
+}
+
+priv fn compact_post(p: leech.model.Post) -> str {
+    let line: str = "${p.id}  @${one_line(p.author_handle)}  "
+    match p.status {
+        .Available => {
+            if p.article is .Some(a) { line.push("[article: ${truncate_text(one_line(a.title), 80)}] ") }
+            line.push(truncate_text(one_line(p.text), COMPACT_TEXT_BYTES))
+            if !p.media.is_empty() { line.push(" [${p.media.len()} media]") }
+            if p.quoted_id is .Some(id) { line.push(" [quotes $id]") }
+            line.push("  ♥${short_count(p.metrics.likes)} ↻${short_count(p.metrics.retweets)}")
+        },
+        .Tombstone { reason } | .Unavailable { reason } => line.push("[unavailable: ${one_line(reason)}]"),
+    }
+    line
+}
+
+/// The posts `feed` lists, in order. Quoted posts that are only context are left out.
+priv fn listed_posts(feed: leech.model.FeedResult) -> Vec<leech.model.Post> {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..feed.posts.len() { by_id.insert(feed.posts[i].id.clone(), i) }
+    let out: Vec<leech.model.Post> = []
+    for id in feed.item_ids {
+        if by_id.lookup(id) is .Some(i) { out.push(feed.posts[i].clone()) }
+    }
+    out
+}
+
+/// One line per post, then a footer when there is more to fetch.
+pub fn format_feed_compact(feed: leech.model.FeedResult) -> str {
+    let out: str = ""
+    for p in listed_posts(feed) {
+        out.push(compact_post(p))
+        out.push("\n")
+    }
+    if out.is_empty() { out.push("No posts found.\n") }
+    if feed.meta.next_cursor is .Some(c) { out.push("next: ${one_line(c)}\n") }
+    if feed.meta.warning is .Some(w) { out.push("warning: ${one_line(w)}\n") }
+    out
+}
+
+/// One line per profile.
+pub fn format_users_compact(users: [leech.model.User]) -> str {
+    let out: str = ""
+    for i in 0..users.len() {
+        let u: view leech.model.User = users[i]
+        let mark: str = if u.verified { " ✓" } else { "" }
+        out.push("${u.id}  @${one_line(u.handle)}$mark  ${one_line(u.name)}  ${short_count(u.followers_count)} followers  ${truncate_text(one_line(u.bio), 100)}\n")
+    }
+    if out.is_empty() { out.push("No users found.\n") }
+    out
+}
+
+/// Every post in `feed`, one JSON object per line: listed posts first, then quoted context, so a
+/// reader can resolve every `quoted_id` it meets.
+pub fn format_feed_ndjson(feed: leech.model.FeedResult) -> str {
+    let listed: Vec<leech.model.Post> = listed_posts(feed)
+    let seen: Set<str> = Set.new()
+    let out: str = ""
+    for p in listed {
+        if !seen.insert(p.id.clone()) { continue }
+        out.push(std.json.encode<leech.model.Post>(p))
+        out.push("\n")
+    }
+    for p in feed.posts {
+        if !seen.insert(p.id.clone()) { continue }
+        out.push(std.json.encode<leech.model.Post>(p))
+        out.push("\n")
+    }
+    out
+}
+
+/// Renders `feed`. `pretty` indents JSON; the other formats ignore it.
+pub fn format_feed(feed: leech.model.FeedResult, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => leech.mcp.format_feed_markdown(feed),
+        .Json => if pretty {
+            std.json.encode_pretty<leech.model.FeedResult>(feed)
+        } else {
+            std.json.encode<leech.model.FeedResult>(feed)
+        },
+        .Ndjson => format_feed_ndjson(feed),
+        .Compact => format_feed_compact(feed),
+    }
+}
+
+/// Renders profiles. `pretty` indents JSON; the other formats ignore it.
+pub fn format_users(users: Vec<leech.model.User>, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => leech.mcp.format_user_markdown(users),
+        .Json => if pretty {
+            std.json.encode_pretty<Vec<leech.model.User>>(users)
+        } else {
+            std.json.encode<Vec<leech.model.User>>(users)
+        },
+        .Ndjson => {
+            let out: str = ""
+            for u in users {
+                out.push(std.json.encode<leech.model.User>(u))
+                out.push("\n")
+            }
+            out
+        },
+        .Compact => format_users_compact(users),
+    }
+}
+
+/// The article on the first listed post, as Markdown.
+pub fn article_of(feed: leech.model.FeedResult) -> Option<leech.model.Article> {
+    for p in listed_posts(feed) {
+        if p.article is .Some(a) { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Renders one article: its Markdown, or the JSON object.
+pub fn format_article(a: leech.model.Article, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Json | .Ndjson => if pretty && format is .Json {
+            std.json.encode_pretty<leech.model.Article>(a)
+        } else {
+            std.json.encode<leech.model.Article>(a)
+        },
+        .Markdown | .Compact => {
+            let body: str = if a.markdown.is_empty() { a.preview_text.clone() } else { a.markdown.clone() }
+            let note: str = if a.is_full_content { "" } else { "\n\n[article preview only]" }
+            "# ${a.title}\n\n$body$note\n"
+        },
+    }
+}

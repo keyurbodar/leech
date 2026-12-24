@@ -1,0 +1,64 @@
+/// Notifications the server sends without being asked.
+namespace leech.mcp
+
+@derive(std.Json)
+priv struct ResourceUpdatedParams {
+    uri: str
+}
+
+@derive(std.Json)
+priv struct LogMessageParams {
+    level: str
+    logger: str
+    data: str
+}
+
+/// Appends a `notifications/resources/updated` message for `uri`.
+pub fn encode_resource_updated_into(uri: str, mut out: std.bytes.Bytes) fails { jsonrpc.Error } {
+    let params = ResourceUpdatedParams { uri: uri.clone() }
+    jsonrpc.encode_notification_typed_into<ResourceUpdatedParams>("notifications/resources/updated", params, mut out)?
+}
+
+/// Appends a `notifications/message` log entry.
+pub fn encode_log_message_into(level: str, msg: str, mut out: std.bytes.Bytes) fails { jsonrpc.Error } {
+    let params = LogMessageParams { level: level.clone(), logger: SERVER_NAME, data: msg.clone() }
+    jsonrpc.encode_notification_typed_into<LogMessageParams>("notifications/message", params, mut out)?
+}
+
+/// Writes one protocol message to stdout as a single line, in one write.
+priv fn write_line(mut message: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    message.push_byte('\n')
+    std.sys.Stdio.write_out(message.view_of())?
+}
+
+/// Tells a stdio client that the resource at `uri` changed.
+pub fn emit_resource_updated(uri: str) needs { std.sys.Stdio } fails { jsonrpc.Error, std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_resource_updated_into(uri, mut out)?
+    write_line(mut out)?
+}
+
+/// Sends a stdio client one log entry.
+pub fn emit_log_message(level: str, msg: str) needs { std.sys.Stdio } fails { jsonrpc.Error, std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_log_message_into(level, msg, mut out)?
+    write_line(mut out)?
+}
+
+/// Every message `event` causes for `session`: an update when the client subscribed to its
+/// resource, then a log line for clients that only watch the log.
+pub fn event_messages(session: Session, event: leech.automation.AutomationEvent) -> Vec<str> {
+    let out: Vec<str> = []
+    if !session.is_initialized() { return out }
+    if session.is_subscribed(event.resource_uri) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_resource_updated_into(event.resource_uri, mut b) ?? ()
+        if !b.is_empty() { out.push(b.into_str_lossy()) }
+    }
+    if session.wants_log("info") {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_log_message_into("info", "${event.topic}: ${event.summary} (${event.resource_uri})", mut b) ?? ()
+        if !b.is_empty() { out.push(b.into_str_lossy()) }
+    }
+    out
+}

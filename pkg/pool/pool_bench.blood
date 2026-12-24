@@ -1,0 +1,66 @@
+namespace leech.pool
+
+priv const BENCH_NOW_NS: i64 = 1_766_570_000_000_000_000
+
+priv fn bench_pool(size: u64) -> Pool {
+    let cookies: Vec<leech.model.CookieAccount> = []
+    for i in 0..size {
+        cookies.push(leech.model.CookieAccount { id: "account-$i", auth_token: "token", ct0: "csrf", tasks: [], labels: [] })
+    }
+    // A window no run can empty, so every step does the same work.
+    Pool.new(cookies, PoolSchedulerConfig { default_bucket_limit: 4_000_000_000 })
+}
+
+/// One lease and its return on a pool of `size`. Counts the leases granted.
+priv fn bench_cycle(mut p: Pool, headers: [leech.transport.Header]) -> u64 {
+    let outcome: Result<CookieLease, PoolError> = try p.acquire(.Read, "UserTweets", [], BENCH_NOW_NS)
+    match move outcome {
+        .Ok(lease) => {
+            let _ = p.release_success(move lease, headers, 40, BENCH_NOW_NS)
+            1
+        },
+        .Err(_) => 0,
+    }
+}
+
+pub fn bench_pool_cycle_16(mut b: std.perf.Bencher) -> u64 {
+    let p: Pool = bench_pool(16)
+    let total: u64 = 0
+    while b.step() { total += bench_cycle(mut p, []) }
+    total
+}
+
+pub fn bench_pool_cycle_256(mut b: std.perf.Bencher) -> u64 {
+    let p: Pool = bench_pool(256)
+    let total: u64 = 0
+    while b.step() { total += bench_cycle(mut p, []) }
+    total
+}
+
+/// The same with the rate-limit headers X sends. Buckets start over every 256 steps, before a window
+/// can run low.
+pub fn bench_pool_cycle_16_headers(mut b: std.perf.Bencher) -> u64 {
+    let p: Pool = bench_pool(16)
+    let total: u64 = 0
+    let headers: Vec<leech.transport.Header> = [
+        leech.transport.Header { name: "content-type", value: "application/json" },
+        leech.transport.Header { name: "x-rate-limit-limit", value: "500" },
+        leech.transport.Header { name: "x-rate-limit-remaining", value: "499" },
+        leech.transport.Header { name: "x-rate-limit-reset", value: "1766570800" },
+    ]
+    while b.step() {
+        total += bench_cycle(mut p, headers)
+        if total % 256 == 0 {
+            for a in mut p.accounts { a.buckets = [] }
+        }
+    }
+    total
+}
+
+pub fn bench_pool_classify_error(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        if classify_x_error(403, "{\"errors\":[{\"message\":\"Denied by access control\",\"code\":326}]}") is .Challenged { total += 1 }
+    }
+    total
+}

@@ -1,0 +1,17 @@
+/// `leech.cli`: the `leech` command line.
+///
+/// - `args.blood`: the commands and options.
+/// - `output.blood`: Markdown, JSON, NDJSON and compact rendering.
+/// - `run.blood`: startup and command dispatch.
+/// - `accounts.blood`: `leech cookies` and `leech registry`.
+/// - `schedules.blood`: `leech schedule` and `leech daemon`.
+namespace leech.cli
+
+/// Why a command stopped. `message` is ready to print.
+@derive(Eq, Show)
+pub enum CliError {
+    /// The command line asks for something that makes no sense. Exits 2.
+    BadUsage { message: str },
+    /// The command could not finish. Exits 1.
+    Failed { message: str },
+}

@@ -1,0 +1,196 @@
+/// The stdio transport: one JSON-RPC message per line, in both directions. Only protocol messages
+/// reach stdout; diagnostics go to stderr.
+namespace leech.mcp
+
+/// The longest line accepted, matching the JSON-RPC server's payload limit.
+pub const MAX_LINE_BYTES: u64 = 16_777_216
+
+/// Splits a byte stream into lines, however the reads fall.
+pub struct LineScanner {
+    priv partial: Vec<u8>
+    priv discarding: bool
+    priv max_line: u64
+}
+
+pub fn LineScanner.new(max_line: u64 = MAX_LINE_BYTES) -> LineScanner {
+    LineScanner { partial: [], discarding: false, max_line }
+}
+
+/// Takes the finished line out of `s`. A line over the limit comes out as `!`, which is not JSON,
+/// so the client gets a parse error instead of silence.
+priv fn take_line(mut s: LineScanner) -> Vec<u8> {
+    let line: Vec<u8> = std.mem.replace<Vec<u8>>(mut s.partial, [])
+    if s.discarding {
+        s.discarding = false
+        return ['!']
+    }
+    if line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+    line
+}
+
+/// Consumes `bytes` and returns every line they complete, without terminators or blank lines.
+pub fn LineScanner.feed(mut s: LineScanner, bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        push_partial(mut s, bytes[start..i])
+        let line: Vec<u8> = take_line(mut s)
+        if !line.is_empty() { out.push(line) }
+        start = i + 1
+    }
+    push_partial(mut s, bytes[start..bytes.len()])
+    out
+}
+
+priv fn push_partial(mut s: LineScanner, bytes: [u8]) {
+    if s.discarding { return }
+    if s.partial.len() + bytes.len() > s.max_line {
+        s.partial.clear()
+        s.discarding = true
+        return
+    }
+    s.partial.push_bytes(bytes)
+}
+
+/// The final line, when the stream ended without a newline.
+pub fn LineScanner.finish(mut s: LineScanner) -> Option<Vec<u8>> {
+    let line: Vec<u8> = take_line(mut s)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+/// Reads stdin to its end, sending each line to `lines`, then closes it.
+priv fn read_lines(lines: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } {
+    let scanner: LineScanner = LineScanner.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("leech mcp: reading stdin failed: $e")
+                0
+            },
+        }
+        if n == 0 { break }
+        for line in move scanner.feed(buf.view_of()) { let _ = lines.send(move line) }
+    }
+    if scanner.finish() is .Some(line) { let _ = lines.send(line.clone()) }
+    lines.close()
+}
+
+/// How long the server waits for input between looks at the scheduler.
+priv const POLL_NS: u64 = 250_000_000
+
+/// Serves MCP on stdin and stdout until stdin closes.
+///
+/// Requests run one at a time in arrival order. A `notifications/cancelled` drops the request it
+/// names if that request has not started; one already running finishes. Script paths in
+/// `cfg.schedules` must already be expanded (`leech.automation.expand_script_paths`).
+pub fn run_stdio(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    // Unbounded, so a reader that runs to completion before the loop starts cannot block on it.
+    let lines: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded<Vec<u8>>()
+    defer std.sync.Channel.release(move lines)
+    scope {
+        let reader = fork { read_lines(lines) }
+        let served: Result<(), std.sys.IoError> = try serve_lines(mut engine, cfg, lines)
+        std.tasks.Task.join_ok<()>(move reader)
+        if served is .Err(e) { fail e }
+    }
+}
+
+priv fn serve_lines(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    lines: std.sync.Channel<Vec<u8>>,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let session: Session = Session.new(watch_names(cfg))
+    let background: Background = Background.start(cfg)
+    let queue: Vec<Vec<u8>> = []
+    let open: bool = true
+    while open || !queue.is_empty() {
+        if queue.is_empty() {
+            match lines.recv_timeout(POLL_NS) {
+                .Ok(line) => accept_line(mut session, mut queue, line),
+                .Err(.Timeout) => (),
+                .Err(.Closed) => { open = false },
+            }
+        }
+        // Take everything that has arrived, so a cancellation overtakes the request it names.
+        let more: bool = open
+        while more {
+            match lines.try_recv() {
+                .Ok(line) => accept_line(mut session, mut queue, line),
+                .Err(.Empty) => { more = false },
+                .Err(.Closed) => {
+                    more = false
+                    open = false
+                },
+            }
+        }
+        if !queue.is_empty() {
+            let payload: Vec<u8> = queue.remove(0) ?? []
+            answer_line(mut session, mut engine, cfg, payload)?
+        }
+        if queue.is_empty() { session.clear_cancelled() }
+        if open {
+            for event in background.tick(mut engine) {
+                session.record_event(event)
+                if !cfg.mcp.emit_events { continue }
+                for message in event_messages(session, event) { write_message(message)? }
+            }
+        }
+    }
+}
+
+/// Applies a notification at once and queues anything else.
+priv fn accept_line(mut session: Session, mut queue: Vec<Vec<u8>>, line: Vec<u8>) {
+    if is_notification(line) {
+        let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = session.respond(line, mut unused)
+        return
+    }
+    queue.push(line.clone())
+}
+
+priv fn answer_line(
+    mut session: Session,
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    payload: Vec<u8>,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    if request_id(payload) is .Some(id) {
+        // MCP forbids answering a cancelled request.
+        if session.take_cancelled(id) { return }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if handle_message(mut session, mut engine, cfg, payload, mut out) { write_line(mut out)? }
+}
+
+priv fn write_message(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message.len() + 1)
+    line.push_str(message)
+    write_line(mut line)?
+}

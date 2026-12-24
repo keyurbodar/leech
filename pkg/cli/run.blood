@@ -1,0 +1,326 @@
+/// Startup and command dispatch.
+namespace leech.cli
+
+/// Parses the command line, runs it, and returns the exit code: 0, 1 on failure, 2 on bad usage.
+pub fn run_cli() -> u8 needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let args: LeechArgs = try {
+        cli.try_parse_env_as<LeechArgs>("leech", leech.mcp.SERVER_VERSION)?
+    } catch {
+        u => return cli.report(u),
+    }
+    try {
+        run_command(args)?
+        0
+    } catch {
+        CliError.BadUsage { message } => {
+            std.sys.Stdio.eprintln("leech: $message")
+            2
+        },
+        CliError.Failed { message } => {
+            std.sys.Stdio.eprintln("leech: $message")
+            1
+        },
+    }
+}
+
+/// The config file with the command line's overrides applied and script paths expanded.
+priv fn effective_config(global: GlobalArgs) -> leech.config_store.LeechConfig
+    needs { std.sys.Env, std.sys.Fs } fails { CliError }
+{
+    let cfg: leech.config_store.LeechConfig = try {
+        leech.config_store.load_config(global.config)?
+    } catch {
+        e => fail CliError.Failed { message: "config: $e" },
+    }
+    let named: Option<str> = match global.cookies {
+        .Some(path) => .Some(path.clone()),
+        .None => std.sys.Env.var("LEECH_COOKIES"),
+    }
+    if named is .Some(path) {
+        if !path.is_empty() { cfg.general.cookies_path = path.clone() }
+    }
+    cfg.schedules = leech.automation.expand_script_paths(cfg.schedules)
+    cfg
+}
+
+priv fn engine_failure(e: leech.engine.EngineError) -> CliError { CliError.Failed { message: "$e" } }
+
+priv fn plan_failure(e: leech.mcp.PlanError) -> CliError {
+    match e {
+        .BadArguments { message } => CliError.BadUsage { message: message.clone() },
+        .UnknownTool { name } => CliError.BadUsage { message: "unknown tool $name" },
+    }
+}
+
+priv fn open_engine(cfg: leech.config_store.LeechConfig) -> leech.engine.Engine
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError }
+{
+    try { leech.engine.Engine.open(cfg)? } catch { e => fail engine_failure(e) }
+}
+
+/// Prints `text`, ending with a newline. A reader that hangs up early is not an error.
+priv fn print_text(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let line: str = if text.ends_with("\n") { text.clone() } else { "$text\n" }
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } catch {
+        e => fail CliError.Failed { message: "$e" },
+    }
+}
+
+/// How this run prints results.
+@derive(Copy)
+priv struct Printer {
+    format: OutputFormat
+    tty: bool
+}
+
+priv fn printer(global: GlobalArgs, cfg: leech.config_store.LeechConfig) -> Printer needs { std.sys.Stdio } {
+    Printer {
+        format: global.format ?? format_from_name(cfg.general.default_format),
+        tty: std.sys.Stdio.is_tty(1),
+    }
+}
+
+/// Prints rendered results. On a terminal, control characters in fetched text are dropped first.
+priv fn print_result(p: Printer, text: str) needs { std.sys.Stdio } fails { CliError } {
+    print_text(if p.tty { strip_controls(text) } else { text.clone() })?
+}
+
+priv fn print_feed(p: Printer, feed: leech.model.FeedResult) needs { std.sys.Stdio } fails { CliError } {
+    print_result(p, format_feed(feed, p.format, p.tty))?
+}
+
+priv fn check_limit(limit: u64) fails { CliError } {
+    if limit == 0 || limit > leech.mcp.MAX_LIMIT {
+        fail CliError.BadUsage { message: "-n must be from 1 to ${leech.mcp.MAX_LIMIT}" }
+    }
+}
+
+priv fn check_targets(targets: [str]) fails { CliError } {
+    if targets.is_empty() { fail CliError.BadUsage { message: "name at least one target" } }
+}
+
+/// One read command, validated.
+@derive(Eq, Show)
+priv enum ReadPlan {
+    Posts { ids: Vec<str> },
+    Thread { id: str, with_replies: bool },
+    Article { id: str },
+    Feed { targets: Vec<str>, limit: u64, cursor: Option<str> },
+    Users { targets: Vec<str> },
+    Find { query: str, mode: SearchMode, limit: u64, cursor: Option<str> },
+    Cached { query: str, limit: u64 },
+}
+
+priv fn one_post_id(raw: str) -> str fails { CliError } {
+    let ids: Vec<str> = try { leech.mcp.plan_post_ids([raw.clone()])? } catch { e => fail plan_failure(e) }
+    ids[0].clone()
+}
+
+priv fn feed_plan(raw: [str], limit: u64, cursor: Option<str>) -> ReadPlan fails { CliError } {
+    check_targets(raw)?
+    check_limit(limit)?
+    let targets: Vec<str> = try { leech.mcp.plan_feed_targets(raw)? } catch { e => fail plan_failure(e) }
+    if cursor is .Some(_) && targets.len() > 1 {
+        fail CliError.BadUsage { message: "--cursor continues one target, so name a single target with it" }
+    }
+    ReadPlan.Feed { targets, limit, cursor: cursor.clone() }
+}
+
+/// The read `verb` asks for, or `.None` when it is not a read.
+priv fn read_plan(verb: Verb) -> Option<ReadPlan> fails { CliError } {
+    match verb {
+        .Post { targets } => {
+            check_targets(targets)?
+            let ids: Vec<str> = try { leech.mcp.plan_post_ids(targets)? } catch { e => fail plan_failure(e) }
+            .Some(ReadPlan.Posts { ids })
+        },
+        .Thread { target, with_replies } => .Some(ReadPlan.Thread { id: one_post_id(target)?, with_replies }),
+        .Article { target } => .Some(ReadPlan.Article { id: one_post_id(target)? }),
+        .Posts { targets, limit, cursor } => .Some(feed_plan(targets, limit, cursor)?),
+        .User { targets } => {
+            check_targets(targets)?
+            let users: Vec<str> = try { leech.mcp.plan_user_targets(targets)? } catch { e => fail plan_failure(e) }
+            .Some(ReadPlan.Users { targets: users })
+        },
+        .List { list_id, limit, cursor } => {
+            let target: str = if leech.engine.is_numeric_id(list_id) { "list:$list_id" } else { list_id.clone() }
+            let plan: ReadPlan = feed_plan([target], limit, cursor)?
+            if plan is .Feed { targets, .. } && !targets[0].starts_with("list:") {
+                fail CliError.BadUsage { message: "\"$list_id\" is not a list ID or list URL" }
+            }
+            .Some(plan)
+        },
+        .Search { query, limit, mode, cursor } => {
+            check_limit(limit)?
+            .Some(ReadPlan.Find { query: query.clone(), mode, limit, cursor: cursor.clone() })
+        },
+        // The engine reads the chronological home timeline, which is what `--latest` asks for.
+        .Home { limit, latest: _ } => .Some(feed_plan(["home"], limit, .None)?),
+        .Bookmarks { limit } => .Some(feed_plan(["bookmarks"], limit, .None)?),
+        .Cache { verb: action } => match action {
+            .Search { query, limit } => {
+                check_limit(limit)?
+                .Some(ReadPlan.Cached { query: query.clone(), limit })
+            },
+        },
+        .Cookies { .. } | .Registry { .. } | .Schedule { .. } | .Daemon | .Mcp { .. } => .None,
+    }
+}
+
+priv fn read_options(
+    global: GlobalArgs,
+    cfg: leech.config_store.LeechConfig,
+    limit: u64,
+    cursor: Option<str>,
+) -> leech.engine.EngineOptions {
+    let opts: leech.engine.EngineOptions = leech.mcp.engine_options(cfg, limit, cursor)
+    opts.fresh = global.fresh
+    opts.budget = global.budget.clone()
+    opts
+}
+
+/// Runs one read and returns the text to print.
+priv fn run_read(
+    mut engine: leech.engine.Engine,
+    global: GlobalArgs,
+    cfg: leech.config_store.LeechConfig,
+    plan: ReadPlan,
+    p: Printer,
+) -> str
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { leech.engine.EngineError, CliError }
+{
+    match plan {
+        .Posts { ids } => {
+            let opts = read_options(global, cfg, ids.len(), .None)
+            format_feed(leech.engine.get_posts_by_ids(mut engine, ids, opts)?, p.format, p.tty)
+        },
+        .Thread { id, with_replies } => {
+            let opts = read_options(global, cfg, leech.mcp.MAX_LIMIT, .None)
+            format_feed(leech.engine.get_thread(mut engine, id, with_replies, opts)?, p.format, p.tty)
+        },
+        .Article { id } => {
+            let opts = read_options(global, cfg, 1, .None)
+            let feed: leech.model.FeedResult = leech.engine.get_posts_by_ids(mut engine, [id.clone()], opts)?
+            let .Some(article) = article_of(feed) else {
+                fail CliError.Failed { message: "post $id has no article" }
+            }
+            format_article(article, p.format, p.tty)
+        },
+        .Feed { targets, limit, cursor } => {
+            let opts = read_options(global, cfg, limit, cursor)
+            format_feed(leech.engine.get_feed(mut engine, targets, opts)?, p.format, p.tty)
+        },
+        .Users { targets } => {
+            let opts = read_options(global, cfg, targets.len(), .None)
+            format_users(leech.engine.get_users(mut engine, targets, opts)?, p.format, p.tty)
+        },
+        .Find { query, mode, limit, cursor } => {
+            let opts = read_options(global, cfg, limit, cursor)
+            format_feed(leech.engine.search(mut engine, query, mode.engine_name(), opts)?, p.format, p.tty)
+        },
+        .Cached { query, limit } => format_feed(leech.engine.query_cache(mut engine, query, limit)?, p.format, p.tty),
+    }
+}
+
+priv fn run_command(args: LeechArgs) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    // Check the command before touching the config, the database or the network.
+    let plan: Option<ReadPlan> = read_plan(args.verb)?
+    let cfg: leech.config_store.LeechConfig = effective_config(args.global)?
+    if plan is .Some(read) {
+        if args.global.cookies is .Some(path) {
+            // The engine treats a missing cookie file as "no accounts"; one named here must exist.
+            let _ = load_accounts(path)?
+        }
+        let p: Printer = printer(args.global, cfg)
+        let engine: leech.engine.Engine = open_engine(cfg)?
+        defer leech.engine.Engine.close(move engine)
+        let text: str = try {
+            run_read(mut engine, args.global, cfg, read, p)?
+        } catch {
+            CliError.BadUsage { message } => fail CliError.BadUsage { message: message.clone() },
+            CliError.Failed { message } => fail CliError.Failed { message: message.clone() },
+            e => fail engine_failure(e),
+        }
+        print_result(p, text)?
+        return
+    }
+    match args.verb {
+        .Cookies { verb: action } => match action {
+            .Import { json_path } => cookies_import(cfg, json_path)?,
+            .Status => cookies_status(cfg)?,
+            .Check => cookies_check(cfg)?,
+        },
+        .Registry { verb: action } => match action {
+            .Sync => registry_sync(cfg)?,
+        },
+        .Schedule { verb: action } => match action {
+            .List => schedule_list(cfg)?,
+            .Run { name } => schedule_run(cfg, name)?,
+        },
+        .Daemon => run_daemon(cfg)?,
+        .Mcp { transport, listen } => run_mcp(cfg, transport, listen)?,
+        // `read_plan` handled every other command.
+        .Post { .. } | .Thread { .. } | .Article { .. } | .Posts { .. } | .User { .. } | .List { .. }
+        | .Search { .. } | .Home { .. } | .Bookmarks { .. } | .Cache { .. } => (),
+    }
+}
+
+/// The transport to serve: the flag, else the config file.
+priv fn mcp_transport(cfg: leech.config_store.LeechConfig, flag: Option<TransportKind>) -> TransportKind fails { CliError } {
+    if flag is .Some(kind) { return kind }
+    if cfg.mcp.transport == "stdio" { return .Stdio }
+    if cfg.mcp.transport == "http" { return .Http }
+    fail CliError.Failed { message: "config: mcp.transport must be \"stdio\" or \"http\", not \"${cfg.mcp.transport}\"" }
+}
+
+priv fn run_mcp(
+    cfg: leech.config_store.LeechConfig,
+    transport: Option<TransportKind>,
+    listen: Option<str>,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    let kind: TransportKind = mcp_transport(cfg, transport)?
+    let engine: leech.engine.Engine = open_engine(cfg)?
+    defer leech.engine.Engine.close(move engine)
+    match kind {
+        .Stdio => {
+            try { leech.mcp.run_stdio(mut engine, cfg)? } catch { e => fail CliError.Failed { message: "$e" } }
+        },
+        .Http => {
+            let addr: str = listen.clone() ?? cfg.mcp.http_listen.clone()
+            try { leech.mcp.run_http(mut engine, addr, cfg)? } catch { e => fail CliError.Failed { message: "$e" } }
+        },
+    }
+}

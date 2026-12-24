@@ -1,0 +1,134 @@
+/// Total accessors over `std.json.DocNode`: a missing key or a wrong type reads as absent.
+namespace leech.parser
+
+priv fn js_doc(json_body: str) -> std.json.Doc fails { ParseError } {
+    try {
+        std.json.Doc.parse(json_body)?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseError.InvalidJson { at: at },
+    }
+}
+
+/// The member `key` when it is an object, so an explicit `null` reads as absent.
+priv fn js_obj(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+/// [[js_obj]] on `a`, then on `b`.
+priv fn js_obj_either(a: std.json.DocNode, b: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { a, b } {
+    if js_obj(a, key) is .Some(v) { return .Some(v) }
+    js_obj(b, key)
+}
+
+/// The non-empty string at `key`.
+priv fn js_str(n: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .None }
+    js_as_str(v)
+}
+
+priv fn js_as_str(v: std.json.DocNode) -> Option<str> {
+    if !v.is_str() || v.len() == 0 { return .None }
+    v.as_str()
+}
+
+/// The non-empty string at `a.b`.
+priv fn js_sub_str(n: std.json.DocNode, a: str, b: str) -> Option<str> {
+    let .Some(m) = n.get(a) else { return .None }
+    let .Some(v) = m.get(b) else { return .None }
+    js_as_str(v)
+}
+
+/// `a` when present, else `b`. (`??` unwraps, so it cannot chain two options.)
+priv fn either_str(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    if a.is_some() { a } else { b }
+}
+
+priv fn js_text(n: std.json.DocNode, key: str) -> str {
+    js_str(n, key) ?? ""
+}
+
+/// The first non-empty string among `keys`.
+priv fn js_first_str(n: std.json.DocNode, keys: [str]) -> Option<str> {
+    for i in 0..keys.len() {
+        let found: Option<str> = js_str(n, keys[i])
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// An id written as a string or as a bare integer.
+priv fn js_id(n: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .None }
+    js_as_id(v)
+}
+
+priv fn js_as_id(v: std.json.DocNode) -> Option<str> {
+    if v.is_str() { return js_as_str(v) }
+    let .Some(num) = v.as_u64() else { return .None }
+    let out: str = ""
+    out.push_u64(num)
+    .Some(out)
+}
+
+priv fn js_str_is(n: std.json.DocNode, key: str, want: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    let .Some(b) = v.as_str_bytes() else { return false }
+    std.bytes.eq(b, want)
+}
+
+priv fn js_true(n: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+/// A count written as an integer, a float or a decimal string with optional commas.
+priv fn js_count(n: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(v) = n.get(key) else { return .None }
+    js_as_count(v)
+}
+
+priv fn js_as_count(v: std.json.DocNode) -> Option<u64> {
+    if v.as_u64() is .Some(num) { return .Some(num) }
+    if v.as_f64() is .Some(f) { return .Some(if f > 0.0 { f.to_u64() } else { 0 }) }
+    let .Some(s) = js_as_str(v) else { return .None }
+    let plain: str = s.replace(",", "")
+    try {
+        .Some(std.num.parse_u64(plain)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn js_dim(n: std.json.DocNode, key: str) -> u32 {
+    let raw: u64 = js_count(n, key) ?? 0
+    if raw > 4_294_967_295 { 0 } else { raw.to_u32() }
+}
+
+/// The first `errors[]` entry, when a response carries one.
+priv fn js_api_error(root: std.json.DocNode) -> Option<ParseError> {
+    let .Some(errs) = root.get("errors") else { return .None }
+    let .Some(first) = errs.at(0) else { return .None }
+    let code: i64 = js_error_code(first) ?? 0
+    .Some(ParseError.Api { code: code, message: js_str(first, "message") ?? "unknown error" })
+}
+
+priv fn js_error_code(e: std.json.DocNode) -> Option<i64> {
+    if e.get("code") is .Some(c) { return c.as_i64() }
+    let .Some(ext) = e.get("extensions") else { return .None }
+    ext.get("code")?.as_i64()
+}
+
+/// What to report when `what` is absent: the API's own error if there is one.
+priv fn js_missing(root: std.json.DocNode, what: str) -> ParseError {
+    match js_api_error(root) {
+        .Some(e) => e,
+        .None => ParseError.MissingData { what: what.clone() },
+    }
+}
+
+/// The `data` object of a GraphQL response.
+priv fn js_data(root: std.json.DocNode) -> std.json.DocNode from { root } fails { ParseError } {
+    let .Some(data) = js_obj(root, "data") else { fail js_missing(root, "data") }
+    data
+}

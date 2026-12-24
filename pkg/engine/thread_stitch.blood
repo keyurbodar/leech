@@ -1,0 +1,150 @@
+/// Self-thread assembly from posts already in hand. Costs no API calls.
+namespace leech.engine
+
+/// Longest reply chain followed in either direction.
+pub const MAX_THREAD_WALK: u64 = 500
+
+/// Posts by id, plus each post's replies by the same author, oldest first.
+priv struct ReplyGraph {
+    priv by_id: std.SecureMap<str, u64>
+    priv self_replies: std.SecureMap<str, Vec<u64>>
+}
+
+priv fn reply_graph(posts: [leech.model.Post], key: std.crypto.SipKey) -> ReplyGraph {
+    let by_id: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    for i in 0..posts.len() { by_id.insert(posts[i].id.clone(), i) }
+    let self_replies: std.SecureMap<str, Vec<u64>> = std.SecureMap.with_key(key)
+    // Walking oldest first leaves every reply list sorted.
+    for i in oldest_first(posts) {
+        let p: view leech.model.Post = posts[i]
+        if p.is_retweet || !is_self_reply(p, posts, by_id) { continue }
+        let .Some(parent) = p.in_reply_to_id else { continue }
+        let at = self_replies.ensure_str(parent, [])
+        self_replies.push_at(at, i)
+    }
+    ReplyGraph { by_id, self_replies }
+}
+
+priv fn oldest_first(posts: [leech.model.Post]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(posts.len())
+    for i in 0..posts.len() { order.push(i) }
+    order.sort_by { a, b => compare_ids(posts[a].id, posts[b].id) }
+    order
+}
+
+/// Reports whether `p` replies to its own author. `in_reply_to_user_id` decides it when present;
+/// otherwise the parent post does, if it is in hand.
+priv fn is_self_reply(p: leech.model.Post, posts: [leech.model.Post], by_id: std.SecureMap<str, u64>) -> bool {
+    if p.author_id.is_empty() { return false }
+    if p.in_reply_to_user_id is .Some(uid) { return uid == p.author_id }
+    if p.in_reply_to_id is .Some(parent) {
+        if by_id.get_cloned(parent) is .Some(at) { return posts[at].author_id == p.author_id }
+    }
+    false
+}
+
+/// Finds every self-thread of two or more posts, ordered by where its root first shows up in
+/// `posts`. A post belongs to at most one thread, and where an author forked their own thread the
+/// oldest reply wins.
+pub fn stitch_self_threads(posts: [leech.model.Post], key: std.crypto.SipKey) -> Vec<leech.model.ThreadView> {
+    let graph = reply_graph(posts, key)
+    let threads: Vec<leech.model.ThreadView> = []
+    let used: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for i in 0..posts.len() {
+        let top = climb(i, posts, graph)
+        let root: view leech.model.Post = posts[top]
+        if used.contains(root.id) { continue }
+        let ids = descend(top, posts, graph)
+        used.insert(root.id.clone(), ())
+        let above = is_self_reply(root, posts, graph.by_id)
+        if ids.len() < 2 && !above { continue }
+        threads.push(leech.model.ThreadView {
+            root_id: root.id.clone(),
+            focal_id: posts[i].id.clone(),
+            post_ids: ids,
+            has_more_above: above,
+            has_more_below: false,
+        })
+    }
+    threads
+}
+
+/// Climbs self-replies from `from` to the highest post in hand.
+priv fn climb(from: u64, posts: [leech.model.Post], graph: ReplyGraph) -> u64 {
+    let at = from
+    for _ in 0..MAX_THREAD_WALK {
+        if !is_self_reply(posts[at], posts, graph.by_id) { break }
+        let .Some(parent) = posts[at].in_reply_to_id else { break }
+        let .Some(up) = graph.by_id.get_cloned(parent) else { break }
+        // A parent is always older. Anything else is malformed data that could form a cycle.
+        if !id_is_newer(posts[at].id, posts[up].id) { break }
+        at = up
+    }
+    at
+}
+
+/// Follows the oldest self-reply down from `top`, returning ids in reading order.
+priv fn descend(top: u64, posts: [leech.model.Post], graph: ReplyGraph) -> Vec<str> {
+    let ids: Vec<str> = [posts[top].id.clone()]
+    let at = top
+    for _ in 0..MAX_THREAD_WALK {
+        let .Some(replies) = graph.self_replies.get_view(posts[at].id) else { break }
+        let .Some(down) = replies.get_cloned(0) else { break }
+        if !id_is_newer(posts[down].id, posts[at].id) { break }
+        ids.push(posts[down].id.clone())
+        at = down
+    }
+    ids
+}
+
+/// Builds the thread around `focal_id`: the focal author's chain up to its root and down to its
+/// last self-reply. When a deleted post breaks the climb, the thread is anchored on
+/// `conversation_id`, so `root_id` still names the real root and `has_more_above` is set.
+pub fn stitch_focal_thread(focal_id: str, posts: [leech.model.Post], key: std.crypto.SipKey) -> Option<leech.model.ThreadView> {
+    let graph = reply_graph(posts, key)
+    let .Some(focal) = graph.by_id.get_cloned(focal_id) else { return .None }
+    let top = climb(focal, posts, graph)
+    let root: view leech.model.Post = posts[top]
+    let ids = descend(top, posts, graph)
+    // The focal post can sit on a fork that the oldest-reply walk did not take.
+    if !ids.contains(focal_id) {
+        ids = path_up(focal, top, posts, graph)
+        let below = descend(focal, posts, graph)
+        for i in 1..below.len() { ids.push(below[i].clone()) }
+    }
+    let above = is_self_reply(root, posts, graph.by_id)
+    let anchored = above && !root.conversation_id.is_empty()
+    Option.Some(leech.model.ThreadView {
+        root_id: if anchored { root.conversation_id.clone() } else { root.id.clone() },
+        focal_id: focal_id.clone(),
+        post_ids: ids,
+        has_more_above: above,
+        has_more_below: false,
+    })
+}
+
+/// Ids from `top` down to `from`, both included, along reply links.
+priv fn path_up(from: u64, top: u64, posts: [leech.model.Post], graph: ReplyGraph) -> Vec<str> {
+    let ids: Vec<str> = [posts[from].id.clone()]
+    let at = from
+    for _ in 0..MAX_THREAD_WALK {
+        if at == top { break }
+        let .Some(parent) = posts[at].in_reply_to_id else { break }
+        let .Some(up) = graph.by_id.get_cloned(parent) else { break }
+        ids.push(posts[up].id.clone())
+        at = up
+    }
+    ids.reverse()
+    ids
+}
+
+/// Threads worth a `TweetDetail` call: their root is missing, so stitching could not finish them.
+/// At most `limit` are returned.
+pub fn incomplete_threads(threads: [leech.model.ThreadView], limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in threads {
+        if out.len() >= limit { break }
+        if t.has_more_above || t.has_more_below { out.push(t.focal_id.clone()) }
+    }
+    out
+}

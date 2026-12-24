@@ -1,0 +1,58 @@
+namespace leech.transport
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: Option<str>
+    pub timeout_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: str
+    pub latency_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum TransportError {
+    Network { message: str },
+    Timeout { url: str },
+    Decompress { message: str },
+    InvalidUrl { url: str },
+}
+
+pub shareable service Transport {
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError }
+}
+
+/// The first header named `name` (ASCII case-insensitive), or `.None`.
+pub fn header_get(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Every value of the header named `name` (ASCII case-insensitive), in wire order. Use this for
+/// `Set-Cookie`, which servers repeat instead of joining.
+pub fn header_get_all(headers: [Header], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            out.push(h.value.clone())
+        }
+    }
+    out
+}

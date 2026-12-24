@@ -1,0 +1,13 @@
+Package {
+    name: "leech.config_store"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "leech.model" }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

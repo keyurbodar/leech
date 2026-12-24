@@ -1,0 +1,9 @@
+.blood/
+*.db
+*.db-wal
+*.db-shm
+cookies.json
+cookies.toml
+/leech
+target/
+scratch/

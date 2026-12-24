@@ -1,0 +1,96 @@
+/// Benchmarks for `leech.store` over an in-memory database seeded with `BENCH_ROWS` posts.
+namespace leech.store
+
+priv const BENCH_ROWS: u64 = 1000
+
+priv fn sample_post(i: u64, fetched_at_ns: i64) -> leech.model.Post {
+    leech.model.Post {
+        id: "${1850000000000000000u64 + i}",
+        author_id: "${i % 50}",
+        author_handle: "author${i % 50}",
+        author_name: "Author",
+        text: "post number $i about topic${i % 100} and transformer training",
+        created_at: "2026-01-01T00:00:00Z",
+        created_at_epoch: i.to_i64(),
+        lang: .None,
+        conversation_id: "${1850000000000000000u64 + i}",
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: leech.model.PostStatus.Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "bench",
+        fetched_at_ns,
+    }
+}
+
+priv fn sample_batch(from: u64, count: u64, fetched_at_ns: i64) -> Vec<leech.model.Post> {
+    let out: Vec<leech.model.Post> = []
+    for i in from..(from + count) { out.push(sample_post(i, fetched_at_ns)) }
+    out
+}
+
+priv fn measure_refresh(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    upsert_posts_batch(mut s, sample_batch(0, 100, 0))?
+    // Newer copies with the same text: the common metrics-only refresh of a timeline page.
+    let tick: i64 = 0
+    while b.step() {
+        tick += 1
+        upsert_posts_batch(mut s, sample_batch(0, 100, tick))?
+    }
+    let (posts, _, _) = stats(mut s)?
+    posts
+}
+
+priv fn measure_get(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    upsert_posts_batch(mut s, sample_batch(0, BENCH_ROWS, 1))?
+    let i: u64 = 0
+    let hits: u64 = 0
+    while b.step() {
+        if get_post(mut s, "${1850000000000000000u64 + (i * 37) % BENCH_ROWS}", -1, 0)? is .Some(_) { hits = hits.wrapping_add(1) }
+        i = (i + 1) % BENCH_ROWS
+    }
+    hits
+}
+
+priv fn measure_search(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    upsert_posts_batch(mut s, sample_batch(0, BENCH_ROWS, 1))?
+    let hits: u64 = 0
+    while b.step() { hits = search_fts(mut s, "topic42 training", 20)?.len() }
+    hits
+}
+
+pub fn bench_store_refresh_100_posts(mut b: std.perf.Bencher) -> u64 {
+    let n = provide { std.sys.MemFs, std.sys.Clock.Fixed } { measure_refresh(mut b) ?? 0 }
+    assert n > 0
+    n
+}
+
+pub fn bench_store_get_post(mut b: std.perf.Bencher) -> u64 {
+    let n = provide { std.sys.MemFs, std.sys.Clock.Fixed } { measure_get(mut b) ?? 0 }
+    assert n > 0
+    n
+}
+
+pub fn bench_store_search_fts(mut b: std.perf.Bencher) -> u64 {
+    let n = provide { std.sys.MemFs, std.sys.Clock.Fixed } { measure_search(mut b) ?? 0 }
+    assert n > 0
+    n
+}

@@ -1,0 +1,83 @@
+/// Packs watched handles into `(from:a OR from:b) since_id:X` queries of at most 512 characters.
+namespace leech.engine
+
+/// Longest `rawQuery` that X's search accepts.
+pub const MAX_SEARCH_QUERY_LEN: u64 = 512
+
+/// Longest X handle.
+pub const MAX_HANDLE_LEN: u64 = 15
+
+priv const FROM_PREFIX: str = "from:"
+priv const OR_SEPARATOR: str = " OR "
+priv const SINCE_PREFIX: str = " since_id:"
+
+/// Longest decimal snowflake that fits in a `u64`.
+priv const MAX_ID_LEN: u64 = 20
+
+/// Strips one leading `@`, lowercases, and rejects anything that is not a valid X handle. This
+/// also keeps caller text from injecting search operators into the query.
+pub fn normalize_handle(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let start: u64 = if trimmed.starts_with("@") { 1 } else { 0 }
+    let bytes: [u8] = trimmed
+    let len: u64 = bytes.len() - start
+    if len == 0 || len > MAX_HANDLE_LEN { return .None }
+    let out: str = ""
+    for i in start..bytes.len() {
+        let c: u8 = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            out.push_byte(c)
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Reports whether `s` is a plausible decimal snowflake id.
+pub fn is_numeric_id(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0 || bytes.len() > MAX_ID_LEN { return false }
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Packs `handles` into as few search queries as fit in [[MAX_SEARCH_QUERY_LEN]] characters.
+/// Every valid handle lands in exactly one query; invalid and repeated handles are dropped, and
+/// a `since_id` that is not numeric is ignored.
+pub fn pack_search_multiplex_queries(handles: [str], since_id: Option<str>, key: std.crypto.SipKey) -> Vec<str> {
+    let suffix: str = ")"
+    if since_id is .Some(id) {
+        if is_numeric_id(id) {
+            suffix.push(SINCE_PREFIX)
+            suffix.push(id)
+        }
+    }
+    let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    let out: Vec<str> = []
+    let current: str = ""
+    for raw in handles {
+        let .Some(handle) = normalize_handle(raw) else { continue }
+        if seen.contains(handle) { continue }
+        let term_len: u64 = FROM_PREFIX.len() + handle.len()
+        if !current.is_empty()
+            && current.len() + OR_SEPARATOR.len() + term_len + suffix.len() > MAX_SEARCH_QUERY_LEN {
+            current.push(suffix)
+            out.push(std.mem.replace(mut current, ""))
+        }
+        current.push(if current.is_empty() { "(" } else { OR_SEPARATOR })
+        current.push(FROM_PREFIX)
+        current.push(handle)
+        seen.insert(handle, ())
+    }
+    if !current.is_empty() {
+        current.push(suffix)
+        out.push(current)
+    }
+    out
+}

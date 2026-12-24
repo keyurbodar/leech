@@ -1,0 +1,15 @@
+/// The `leech` program: live services around `leech.cli`.
+namespace leech.app
+
+pub fn main() -> u8 {
+    // The reactor owns the connection pool, so it stays provided for the life of the process.
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(leech.transport.reactor_config()),
+        leech.transport.BloodTransport,
+    } {
+        leech.cli.run_cli()
+    }
+}

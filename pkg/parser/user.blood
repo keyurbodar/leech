@@ -1,0 +1,88 @@
+/// Users in both the `legacy.*` shape and the newer split shape (`core`, `avatar`, ...).
+namespace leech.parser
+
+/// Parses the `result` user under `user_results` or `user_result`.
+priv fn parse_user_result_of(n: std.json.DocNode, now_ns: i64) -> Option<leech.model.User> {
+    if n.get("user_results") is .Some(ur) {
+        if ur.get("result") is .Some(u) { return parse_user_node(u, now_ns) }
+    }
+    if n.get("user_result") is .Some(ur) {
+        if ur.get("result") is .Some(u) { return parse_user_node(u, now_ns) }
+    }
+    .None
+}
+
+/// A user node, or `.None` when it is unavailable or has no id.
+priv fn parse_user_node(u: std.json.DocNode, now_ns: i64) -> Option<leech.model.User> {
+    if !u.is_object() || js_str_is(u, "__typename", "UserUnavailable") { return .None }
+    // Each accessor below reads the split shape first; `legacy` itself stands in for a missing part.
+    let legacy: std.json.DocNode = match js_obj(u, "legacy") { .Some(x) => x, .None => u }
+    let core: std.json.DocNode = match js_obj(u, "core") { .Some(x) => x, .None => legacy }
+    let id: str = match js_id(u, "rest_id") {
+        .Some(x) => x,
+        .None => match js_id(legacy, "id_str") { .Some(y) => y, .None => return .None },
+    }
+    let links: Vec<TcoLink> = []
+    if legacy.get("entities") is .Some(ent) {
+        if ent.get("description") is .Some(e) { collect_links(e, mut links) }
+    }
+    if u.get("profile_bio") is .Some(pb) {
+        if pb.get("entities") is .Some(ent) {
+            if ent.get("description") is .Some(e) { collect_links(e, mut links) }
+        }
+    }
+    let bio: str = js_sub_str(u, "profile_bio", "description") ?? js_text(legacy, "description")
+    .Some(leech.model.User {
+        id: id,
+        handle: js_str(core, "screen_name") ?? js_text(legacy, "screen_name"),
+        name: js_str(core, "name") ?? js_text(legacy, "name"),
+        bio: render_text(bio, links),
+        avatar_url: either_str(js_sub_str(u, "avatar", "image_url"), js_str(legacy, "profile_image_url_https")),
+        banner_url: either_str(js_sub_str(u, "banner", "image_url"), js_str(legacy, "profile_banner_url")),
+        location: either_str(js_sub_str(u, "location", "location"), js_str(legacy, "location")),
+        website: user_website(u, legacy),
+        verified: user_verified(u, legacy),
+        followers_count: user_count(u, legacy, "relationship_counts", "followers", "followers_count"),
+        following_count: user_count(u, legacy, "relationship_counts", "following", "friends_count"),
+        posts_count: user_count(u, legacy, "tweet_counts", "tweets", "statuses_count"),
+        created_at: js_str(core, "created_at") ?? js_text(legacy, "created_at"),
+        fetched_at_ns: now_ns,
+    })
+}
+
+priv fn user_count(u: std.json.DocNode, legacy: std.json.DocNode, group: str, key: str, legacy_key: str) -> u64 {
+    if u.get(group) is .Some(g) {
+        if g.get(key) is .Some(v) {
+            if js_as_count(v) is .Some(n) { return n }
+        }
+    }
+    js_count(legacy, legacy_key) ?? 0
+}
+
+priv fn user_verified(u: std.json.DocNode, legacy: std.json.DocNode) -> bool {
+    if js_true(u, "is_blue_verified") || js_true(legacy, "verified") { return true }
+    let .Some(v) = js_obj(u, "verification") else { return false }
+    js_true(v, "verified") || js_true(v, "is_blue_verified") || js_str(v, "verified_type").is_some()
+}
+
+priv fn user_website(u: std.json.DocNode, legacy: std.json.DocNode) -> Option<str> {
+    if u.get("profile_bio") is .Some(pb) {
+        if pb.get("entities") is .Some(ent) {
+            if ent.get("url") is .Some(e) {
+                let site: Option<str> = first_expanded_url(e)
+                if site.is_some() { return site }
+            }
+        }
+    }
+    if legacy.get("entities") is .Some(ent) {
+        if ent.get("url") is .Some(e) {
+            let site: Option<str> = first_expanded_url(e)
+            if site.is_some() { return site }
+        }
+    }
+    either_str(js_sub_str(u, "website", "url"), js_str(legacy, "url"))
+}
+
+priv fn first_expanded_url(e: std.json.DocNode) -> Option<str> {
+    js_str(e.get("urls")?.at(0)?, "expanded_url")
+}

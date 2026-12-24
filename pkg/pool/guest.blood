@@ -1,0 +1,99 @@
+/// Guest tokens: X's anonymous session, used before any cookie is spent.
+namespace leech.pool
+
+/// Where guest tokens come from.
+pub const GUEST_ACTIVATE_URL: str = "https://api.x.com/1.1/guest/activate.json"
+/// The bearer X's public web client sends. It identifies the client, not a user.
+pub const WEB_BEARER: str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+
+/// A token with fewer requests left than this is replaced before it runs out.
+priv const GUEST_PURGE_BELOW: i64 = 10
+/// Tokens last about three hours; this one is replaced after 2.5 h.
+priv const GUEST_MAX_AGE_NS: i64 = 9_000_000_000_000
+priv const GUEST_RETRY_NS: i64 = 30_000_000_000
+priv const GUEST_TIMEOUT_MS: u64 = 10_000
+
+@derive(Eq, Show)
+pub enum GuestTokenError {
+    Network { message: str },
+    Rejected { status: u16 },
+    /// The answer held no token.
+    Malformed,
+    /// The last activation failed; try again at `retry_at_ns`.
+    BackingOff { retry_at_ns: i64 },
+}
+
+/// Holds one guest token and replaces it as it wears out.
+pub struct GuestTokenManager {
+    priv bearer: str,
+    priv token: Option<str>,
+    priv fetched_at_ns: i64,
+    priv retry_at_ns: i64,
+}
+
+/// A manager with no token yet. `bearer` is usually [[WEB_BEARER]].
+pub fn GuestTokenManager.new(bearer: str) -> GuestTokenManager {
+    GuestTokenManager { bearer: bearer.clone(), token: .None, fetched_at_ns: 0, retry_at_ns: 0 }
+}
+
+/// Forgets the token, so the next [[GuestTokenManager.get]] activates a new one.
+pub fn GuestTokenManager.purge(mut g: GuestTokenManager) {
+    g.token = .None
+}
+
+/// The current token, activating one when there is none or it is too old.
+pub fn GuestTokenManager.get(mut g: GuestTokenManager, now_ns: i64) -> str needs { leech.transport.Transport } fails { GuestTokenError } {
+    if now_ns - g.fetched_at_ns >= GUEST_MAX_AGE_NS { g.purge() }
+    if g.token is .Some(held) { return held.clone() }
+    if now_ns < g.retry_at_ns { fail GuestTokenError.BackingOff { retry_at_ns: g.retry_at_ns } }
+    let outcome: Result<str, GuestTokenError> = try activate(g.bearer)
+    match move outcome {
+        .Ok(fresh) => {
+            g.token = .Some(fresh.clone())
+            g.fetched_at_ns = now_ns
+            fresh
+        },
+        .Err(error) => {
+            g.retry_at_ns = now_ns + GUEST_RETRY_NS
+            fail error
+        },
+    }
+}
+
+/// Learns from a response sent with `token`: drops it when nearly spent or refused. A response to an
+/// already replaced token changes nothing.
+pub fn GuestTokenManager.observe(mut g: GuestTokenManager, token: str, status: u16, headers: [leech.transport.Header]) {
+    let current: bool = match g.token {
+        .Some(held) => held == token,
+        .None => false,
+    }
+    if !current { return }
+    let spent: bool = match header_i64(headers, "x-rate-limit-remaining") {
+        .Some(left) => left < GUEST_PURGE_BELOW,
+        .None => false,
+    }
+    if spent || status == 401 || status == 403 || status == 429 { g.purge() }
+}
+
+priv fn activate(bearer: str) -> str needs { leech.transport.Transport } fails { GuestTokenError } {
+    let resp: leech.transport.HttpResponse = try {
+        leech.transport.Transport.send(leech.transport.HttpRequest {
+            method: "POST",
+            url: GUEST_ACTIVATE_URL,
+            headers: [leech.transport.Header { name: "Authorization", value: "Bearer $bearer" }],
+            body: .None,
+            timeout_ms: GUEST_TIMEOUT_MS,
+        })?
+    } catch {
+        err => fail GuestTokenError.Network { message: "$err" },
+    }
+    if resp.status != 200 { fail GuestTokenError.Rejected { status: resp.status } }
+    let token: Option<str> = try {
+        std.json.Cursor.new(resp.body).opt_str("guest_token")?
+    } catch {
+        _ => .None,
+    }
+    let .Some(found) = token else { fail GuestTokenError.Malformed }
+    if found.len() == 0 { fail GuestTokenError.Malformed }
+    found
+}

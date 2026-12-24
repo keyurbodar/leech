@@ -1,0 +1,81 @@
+/// Media entities: photos, and videos and GIFs at their highest MP4 bitrate.
+namespace leech.parser
+
+/// The best `video/mp4` URL in a `variants` array. GIF variants may carry no bitrate.
+priv fn best_mp4(variants: std.json.DocNode) -> Option<str> {
+    let best: Option<str> = .None
+    let best_rate: u64 = 0
+    let it: std.json.DocElems = variants.elems()
+    while it.next(variants) is .Some(v) {
+        if !js_str_is(v, "content_type", "video/mp4") { continue }
+        // Article media spells the field `bit_rate`.
+        let rate: u64 = js_count(v, "bitrate") ?? js_count(v, "bit_rate") ?? 0
+        if best.is_some() && rate <= best_rate { continue }
+        let url: Option<str> = js_str(v, "url")
+        if url.is_some() {
+            best = url
+            best_rate = rate
+        }
+    }
+    best
+}
+
+priv fn media_kind(m: std.json.DocNode) -> Option<leech.model.MediaKind> {
+    if js_str_is(m, "type", "photo") { return .Some(.Photo) }
+    if js_str_is(m, "type", "video") { return .Some(.Video) }
+    if js_str_is(m, "type", "animated_gif") || js_str_is(m, "type", "gif") { return .Some(.AnimatedGif) }
+    .None
+}
+
+priv fn media_mp4(m: std.json.DocNode) -> Option<str> {
+    let .Some(vi) = m.get("video_info") else { return .None }
+    let .Some(variants) = vi.get("variants") else { return .None }
+    best_mp4(variants)
+}
+
+priv fn media_dim(m: std.json.DocNode, key: str, size_key: str) -> u32 {
+    if js_obj(m, "original_info") is .Some(o) {
+        let v: u32 = js_dim(o, key)
+        if v > 0 { return v }
+    }
+    if m.get("sizes") is .Some(sz) {
+        if sz.get("large") is .Some(l) { return js_dim(l, size_key) }
+    }
+    0
+}
+
+/// One `extended_entities.media[]` entry.
+priv fn parse_media(m: std.json.DocNode) -> Option<leech.model.Media> {
+    let .Some(kind) = media_kind(m) else { return .None }
+    let still: Option<str> = js_first_str(m, ["media_url_https", "media_url"])
+    let best: Option<str> = if kind is .Photo { still } else { either_str(media_mp4(m), move still) }
+    let .Some(url) = best else { return .None }
+    let duration: Option<u64> = match js_obj(m, "video_info") {
+        .Some(v) => js_count(v, "duration_millis"),
+        .None => .None,
+    }
+    .Some(leech.model.Media {
+        id: js_id(m, "id_str") ?? js_id(m, "media_key") ?? js_id(m, "id") ?? "",
+        kind: kind,
+        url: url,
+        alt_text: js_str(m, "ext_alt_text"),
+        width: media_dim(m, "width", "w"),
+        height: media_dim(m, "height", "h"),
+        duration_ms: duration,
+    })
+}
+
+/// Adds `m` unless media with the same id is already present.
+priv fn push_media(mut out: Vec<leech.model.Media>, move m: leech.model.Media) {
+    for i in 0..out.len() {
+        if !m.id.is_empty() && out[i].id == m.id { return }
+    }
+    out.push(move m)
+}
+
+priv fn collect_media(list: std.json.DocNode, mut out: Vec<leech.model.Media>) {
+    let it: std.json.DocElems = list.elems()
+    while it.next(list) is .Some(m) {
+        if parse_media(m) is .Some(got) { push_media(mut out, got.clone()) }
+    }
+}

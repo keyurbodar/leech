@@ -1,0 +1,11 @@
+Package {
+    name: "leech.parser"
+    caps: []
+    deps: [
+        Dep { name: "leech.model" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    test_caps: [.Clock, .Env, .Scheduler, .Stdio]
+}

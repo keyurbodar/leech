@@ -1,0 +1,168 @@
+/// Profiles, by handle or id.
+namespace leech.engine
+
+/// Names in one `UsersByScreenNames` or `UsersByRestIds` request.
+priv const USERS_PER_BATCH: u64 = 50
+
+/// Profiles `ttl` still trusts, or `.None`.
+priv fn cached_user(mut e: Engine, handle: Option<str>, id: Option<str>, now: i64) -> Option<leech.model.User>
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let ttl_ns: i64 = std.i64.saturating_mul(e.cfg.cache.profile_ttl_sec.to_i64(), NS_PER_SEC)
+    if id is .Some(user_id) {
+        if e.users.get(id_hash(e.key, user_id)) is .Some(u) {
+            if u.id == user_id && now - u.fetched_at_ns <= ttl_ns { return Option.Some(u.clone()) }
+        }
+        return try { leech.store.get_user_by_id(mut e.store, user_id, ttl_ns, now)? } catch {
+            err => fail store_failure(err)
+        }
+    }
+    let .Some(name) = handle else { return .None }
+    try { leech.store.get_user_by_handle(mut e.store, name, ttl_ns, now)? } catch {
+        err => fail store_failure(err)
+    }
+}
+
+priv fn user_batches(names: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at: u64 = 0
+    while at < names.len() {
+        let end: u64 = std.num.min<u64>(at + USERS_PER_BATCH, names.len())
+        out.push(names.slice(at, end))
+        at = end
+    }
+    out
+}
+
+priv fn holds_user(users: Vec<leech.model.User>, handle: str) -> bool {
+    users.any({ u => std.text.eq_ignore_ascii_case(u.handle, handle) })
+}
+
+/// Brings profiles into `g`: from the caches unless `fresh`, then in batches from the cookie pool.
+/// With `use_fx`, handles still missing are asked of FxTwitter one by one.
+priv fn load_users(mut e: Engine, mut g: Gather, handles: Vec<str>, ids: Vec<str>, fresh: bool, use_fx: bool)
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let now: i64 = now_ns()
+    let want_handles: Vec<str> = []
+    let want_ids: Vec<str> = []
+    for h in handles {
+        let hit: Option<leech.model.User> = if fresh { .None } else { cached_user(mut e, Option.Some(h.clone()), .None, now)? }
+        match move hit {
+            .Some(u) => {
+                g.tally.cache_hits += 1
+                tally_saw_tier(mut g.tally, "cache")
+                g.users.push(u)
+            }
+            .None => want_handles.push(h.clone()),
+        }
+    }
+    for id in ids {
+        let hit: Option<leech.model.User> = if fresh { .None } else { cached_user(mut e, .None, Option.Some(id.clone()), now)? }
+        match move hit {
+            .Some(u) => {
+                g.tally.cache_hits += 1
+                tally_saw_tier(mut g.tally, "cache")
+                g.users.push(u)
+            }
+            .None => want_ids.push(id.clone()),
+        }
+    }
+    let calls: Vec<Call> = []
+    for names in user_batches(want_handles) {
+        calls.push(Call { steps: plan_steps(e.cfg.fallback, .None, [users_by_handle_op(names)], .None), lane: .Read, account: .None })
+    }
+    for names in user_batches(want_ids) {
+        calls.push(Call { steps: plan_steps(e.cfg.fallback, .None, [users_by_id_op(names)], .None), lane: .Read, account: .None })
+    }
+    if calls.is_empty() { return }
+    let problem: str = ""
+    for reply in dispatch(mut e, mut g.tally, calls)? {
+        match reply {
+            .Err(why) => { problem = why.clone() }
+            .Ok(r) => match (try leech.parser.parse_users_batch(r.body, now)) {
+                .Ok(users) => g.users.append_cloned(users),
+                .Err(err) => { problem = "${r.tier}: $err" }
+            },
+        }
+    }
+    if problem.is_empty() { return }
+    if !use_fx {
+        tally_warn(mut g.tally, "some profiles could not be looked up ($problem)")
+        return
+    }
+    let rest: Vec<str> = want_handles.filter({ h => !holds_user(g.users, h) })
+    let fx_calls: Vec<Call> = []
+    for h in rest {
+        fx_calls.push(Call {
+            steps: plan_steps(e.cfg.fallback, .None, [], Option.Some(FxCall.Profile { handle: h.clone() })),
+            lane: .Read,
+            account: .None,
+        })
+    }
+    let failed: u64 = 0
+    for reply in dispatch(mut e, mut g.tally, fx_calls)? {
+        match reply {
+            .Err(_) => { failed += 1 }
+            .Ok(r) => match (try leech.parser.parse_fxtwitter_user(r.body, now)) {
+                .Ok(.Some(u)) => g.users.push(u.clone()),
+                .Ok(.None) => (),
+                .Err(_) => { failed += 1 }
+            },
+        }
+    }
+    let ids_missing: bool = want_ids.any({ id => !g.users.any({ u => u.id == id }) })
+    if failed > 0 || ids_missing { tally_warn(mut g.tally, "some profiles could not be looked up ($problem)") }
+}
+
+/// Fetches profiles by `@handle`, numeric id or profile URL, in the order asked for. Accounts that
+/// do not exist are left out. Fails when nothing was found because no tier answered.
+pub fn get_users(mut e: Engine, targets: [str], opts: EngineOptions) -> Vec<leech.model.User>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let handles: Vec<str> = []
+    let ids: Vec<str> = []
+    let order: Vec<UserTarget> = []
+    for raw in targets {
+        let t: UserTarget = user_target(raw)?
+        if t.is_id { ids.push(t.name.clone()) } else { handles.push(t.name.clone()) }
+        order.push(t)
+    }
+    let g: Gather = gather_new(opts.budget, now_ns())
+    load_users(mut e, mut g, dedup_ids(handles, e.key), dedup_ids(ids, e.key), opts.fresh, true)?
+    save_gathered(mut e, mut g)?
+    let out: Vec<leech.model.User> = []
+    for t in order {
+        for u in g.users {
+            let same: bool = if t.is_id { u.id == t.name } else { std.text.eq_ignore_ascii_case(u.handle, t.name) }
+            if same {
+                if !out.any({ o => o.id == u.id }) { out.push(u.clone()) }
+                break
+            }
+        }
+    }
+    if out.is_empty() && !g.tally.warnings.is_empty() {
+        fail EngineError.Unavailable { what: "profiles", message: tally_problem(g.tally, "") }
+    }
+    out
+}
+
+priv struct UserTarget {
+    priv is_id: bool
+    priv name: str
+}
+
+/// A bare number is read as a user id here, although elsewhere it names a post.
+priv fn user_target(raw: str) -> UserTarget fails { EngineError } {
+    match leech.parser.parse_target(raw) {
+        .UserId { id } => UserTarget { is_id: true, name: id.clone() },
+        .PostId { id } if id == raw.trim() => UserTarget { is_id: true, name: id.clone() },
+        .UserHandle { handle } => {
+            let .Some(name) = normalize_handle(handle) else { fail EngineError.BadTarget { target: raw.clone() } }
+            UserTarget { is_id: false, name }
+        }
+        _ => fail EngineError.BadTarget { target: raw.clone() },
+    }
+}

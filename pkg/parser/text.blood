@@ -1,0 +1,197 @@
+/// Text cleanup shared by the parsers: `t.co` expansion, HTML entities and timestamps.
+namespace leech.parser
+
+/// A `t.co` link and its destination. An empty `full` removes the link from the text.
+priv struct TcoLink {
+    pub short: str
+    pub full: str
+}
+
+/// Appends the links of an `entities` / `entity_set` object, media links included.
+priv fn collect_links(entities: std.json.DocNode, mut out: Vec<TcoLink>) {
+    if entities.get("urls") is .Some(urls) {
+        let it: std.json.DocElems = urls.elems()
+        while it.next(urls) is .Some(u) {
+            let .Some(short) = js_str(u, "url") else { continue }
+            let full: str = js_str(u, "expanded_url") ?? short.clone()
+            out.push(TcoLink { short: short, full: full })
+        }
+    }
+    if entities.get("media") is .Some(media) {
+        let mt: std.json.DocElems = media.elems()
+        while mt.next(media) is .Some(m) {
+            let .Some(short) = js_str(m, "url") else { continue }
+            out.push(TcoLink { short: short, full: "" })
+        }
+    }
+}
+
+priv fn resolve_link(url: str, links: [TcoLink]) -> str {
+    for i in 0..links.len() {
+        if links[i].short == url && !links[i].full.is_empty() { return links[i].full.clone() }
+    }
+    url.clone()
+}
+
+/// A link X appends to point a post at itself or at its quoted post.
+priv fn is_self_link(url: str) -> bool {
+    url.starts_with("https://x.com/i/web/status/") || url.starts_with("https://twitter.com/i/web/status/")
+}
+
+/// The end of the `t.co` link starting at `at`, or `at` when none starts there.
+priv fn tco_end(b: [u8], at: u64) -> u64 {
+    let rest: [u8] = b[at..b.len()]
+    let skip: u64 = if std.bytes.starts_with(rest, "https://t.co/") { 13 }
+        else if std.bytes.starts_with(rest, "http://t.co/") { 12 }
+        else { return at }
+    let end: u64 = at + skip
+    while end < b.len() && is_alnum(b[end]) { end += 1 }
+    if end == at + skip { at } else { end }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alnum(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// The byte an HTML entity at `at` stands for, with the entity's length; length 0 for none.
+priv fn html_entity(b: [u8], at: u64) -> (u8, u64) {
+    let rest: [u8] = b[at..b.len()]
+    if std.bytes.starts_with(rest, "&amp;") { return ('&', 5) }
+    if std.bytes.starts_with(rest, "&lt;") { return ('<', 4) }
+    if std.bytes.starts_with(rest, "&gt;") { return ('>', 4) }
+    if std.bytes.starts_with(rest, "&quot;") { return ('"', 6) }
+    if std.bytes.starts_with(rest, "&#34;") { return ('"', 5) }
+    if std.bytes.starts_with(rest, "&#39;") { return ('\'', 5) }
+    (0, 0)
+}
+
+/// Expands known `t.co` links, removes links to attached media, and decodes HTML entities in one
+/// pass. An unknown `t.co` link stays as written.
+priv fn render_text(text: str, links: [TcoLink]) -> str {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let from: u64 = 0
+    let i: u64 = 0
+    let dropped: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c == '&' {
+            let (plain, len): (u8, u64) = html_entity(b, i)
+            if len > 0 {
+                out.push_bytes(b[from..i])
+                out.push_byte(plain)
+                i += len
+                from = i
+            } else {
+                i += 1
+            }
+        } else if c == 'h' {
+            let end: u64 = tco_end(b, i)
+            let hit: Option<u64> = if end > i { find_link(b[i..end], links) } else { .None }
+            if hit is .Some(k) {
+                out.push_bytes(b[from..i])
+                if links[k].full.is_empty() || is_self_link(links[k].full) {
+                    dropped = true
+                    let len: u64 = out.len()
+                    if len > 0 && out.byte(len - 1) == ' ' { out.truncate(len - 1) }
+                } else {
+                    out.push_str(links[k].full)
+                }
+                i = end
+                from = end
+            } else {
+                i = if end > i { end } else { i + 1 }
+            }
+        } else {
+            i += 1
+        }
+    }
+    out.push_bytes(b[from..n])
+    // Every cut above is at an ASCII byte, so the output is still UTF-8.
+    let full: str = std.bytes.Bytes.into_str_lossy(move out)
+    if dropped { full.trim() } else { full }
+}
+
+priv fn find_link(short: [u8], links: [TcoLink]) -> Option<u64> {
+    for i in 0..links.len() {
+        if std.bytes.eq(short, links[i].short) { return .Some(i) }
+    }
+    .None
+}
+
+/// Appends `key` of every element of `list` (`hashtags[].text`, `user_mentions[].screen_name`).
+priv fn collect_strs(entities: std.json.DocNode, list: str, key: str, mut out: Vec<str>) {
+    let .Some(items) = entities.get(list) else { return }
+    let it: std.json.DocElems = items.elems()
+    while it.next(items) is .Some(e) {
+        if js_str(e, key) is .Some(s) && !out.contains(s) { out.push(s.clone()) }
+    }
+}
+
+/// `count` decimal digits at `from`.
+priv fn digits_at(b: [u8], from: u64, count: u64) -> Option<i64> {
+    if from + count > b.len() { return .None }
+    let v: i64 = 0
+    for i in from..from + count {
+        let c: u8 = b[i]
+        if !is_digit(c) { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn month_at(b: [u8], from: u64) -> Option<i64> {
+    if from + 3 > b.len() { return .None }
+    let names: [u8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    for m in 0u64..12u64 {
+        if std.bytes.eq(b[from..from + 3], names[m * 3..m * 3 + 3]) { return .Some(m.to_i64() + 1) }
+    }
+    .None
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date.
+priv fn civil_days(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = y / 400
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Unix seconds of X's `Wed Oct 10 20:19:24 +0000 2018` form.
+priv fn parse_x_date(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() != 30 { return .None }
+    let month: i64 = month_at(b, 4)?
+    let day: i64 = digits_at(b, 8, 2)?
+    let hour: i64 = digits_at(b, 11, 2)?
+    let minute: i64 = digits_at(b, 14, 2)?
+    let second: i64 = digits_at(b, 17, 2)?
+    let off: i64 = digits_at(b, 21, 2)? * 3600 + digits_at(b, 23, 2)? * 60
+    let year: i64 = digits_at(b, 26, 4)?
+    let local: i64 = civil_days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    .Some(if b[20] == '-' { local + off } else { local - off })
+}
+
+/// Unix seconds of a post: its date in either format, else the time encoded in its id, else 0.
+priv fn post_epoch(created_at: str, id: str) -> i64 {
+    if parse_x_date(created_at) is .Some(t) { return t }
+    let iso: Option<i64> = try {
+        .Some(std.time.parse_rfc3339(created_at)?.ns / 1_000_000_000)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if iso is .Some(t) { return t }
+    let num: u64 = try {
+        std.num.parse_u64(id)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+    // Ids below this predate the time-ordered scheme of November 2010.
+    if num < 29_700_000_000 { return 0 }
+    (((num >> 22) + 1_288_834_974_657) / 1000).to_i64()
+}

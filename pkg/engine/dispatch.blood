@@ -1,0 +1,493 @@
+/// Runs reads against X in waves.
+///
+/// A wave has three parts: requests are signed and cookies leased one by one, all of them are sent
+/// in parallel, then leases are returned and failures requeued one by one. Only the sending is
+/// concurrent, so the pool, the registry and the store need no locks. A read that fails moves to
+/// another cookie, then to its next [[Step]], in the following wave.
+namespace leech.engine
+
+/// Cookies tried on one step before moving to the next one.
+priv const MAX_COOKIE_TRIES: u32 = 3
+priv const REQUEST_TIMEOUT_MS: u64 = 15_000
+priv const MOBILE_GRAPHQL_BASE: str = "https://api.x.com/graphql"
+/// Sent until the registry has learnt the current browser's.
+priv const FALLBACK_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+/// Longest gap between two script scans for the same operation.
+priv const REFRESH_EVERY_NS: i64 = 600_000_000_000
+
+/// Why a step could not be used, in words.
+@derive(Eq, Show)
+priv struct Refusal {
+    priv why: str
+}
+
+priv fn refuse(why: str) -> Refusal { Refusal { why: why.clone() } }
+
+/// One read and the ways to answer it, best first.
+priv struct Call {
+    priv steps: Vec<Step>
+    priv lane: leech.model.TaskLane
+    /// Only this account may serve the read.
+    priv account: Option<str>
+}
+
+/// The body that answered a [[Call]], and the tier it came from.
+priv struct Reply {
+    priv tier: str
+    priv body: str
+}
+
+/// How far one call has got.
+priv struct Progress {
+    priv step: u64
+    priv tries: u32
+    /// Accounts that failed this call.
+    priv tried: Vec<str>
+    /// Whether the current step's operation was already looked up again.
+    priv refreshed: bool
+    priv last_error: str
+    priv outcome: Option<Result<Reply, str>>
+}
+
+priv fn Progress.next_step(mut p: Progress, why: str) {
+    p.last_error = why.clone()
+    p.step += 1
+    p.tries = 0
+    p.refreshed = false
+}
+
+priv enum Wire {
+    X { request: leech.transport.HttpRequest },
+    Fx { call: FxCall },
+}
+
+/// Who signed a request.
+priv enum Signer { Cookie, Guest { token: str }, Nobody }
+
+/// What [[plan_attempt]] decided for one call.
+priv enum Plan {
+    Send { attempt: Attempt },
+    /// Every usable cookie is busy with this very wave. Ask again in the next one.
+    Wait,
+    /// No step is left.
+    GiveUp,
+}
+
+/// One request of a wave.
+priv struct Attempt {
+    priv call: u64
+    priv op_name: str
+    priv is_mobile: bool
+    priv tier: str
+    priv signer: Signer
+    priv wire: Wire
+}
+
+/// Answers every call, in order. An `.Err` says why its last step failed. No call outlives the
+/// budget in `t`.
+priv fn dispatch(mut e: Engine, mut t: Tally, calls: [Call]) -> Vec<Result<Reply, str>>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let progress: Vec<Progress> = []
+    for _ in calls {
+        progress.push(Progress { step: 0, tries: 0, tried: [], refreshed: false, last_error: "no tier can answer this", outcome: .None })
+    }
+    let used: Vec<str> = []
+    loop {
+        let attempts: Vec<Attempt> = []
+        let leases: Vec<leech.pool.CookieLease> = Vec.new_linear<leech.pool.CookieLease>()
+        for i in 0..calls.len() {
+            if progress[i].outcome.is_some() { continue }
+            if !tally_can_spend(t) {
+                progress[i].outcome = Option.Some(Result.Err("the request budget is spent"))
+                continue
+            }
+            let plan: Plan = plan_attempt(mut e, calls[i], i, mut progress[i], mut leases)
+            match move plan {
+                .Send { attempt } => {
+                    attempts.push(attempt)
+                    t.api_calls += 1
+                }
+                .Wait => (),
+                .GiveUp => {
+                    let why: str = progress[i].last_error.clone()
+                    progress[i].outcome = Option.Some(Result.Err(why))
+                }
+            }
+        }
+        let results = send_all(e.cfg, attempts)
+        // Leases come off the end of their list, so results are read from the end too.
+        while results.try_pop() is .Some(result) {
+            let Attempt { call, op_name, is_mobile, tier, signer, .. } = attempts.pop() ?? break
+            match signer {
+                .Cookie => {
+                    let .Some(lease) = leases.try_pop() else { continue }
+                    if !used.contains(lease.account_id) { used.push(lease.account_id.clone()) }
+                    settle_cookie(mut e, mut t, mut progress[call], move lease, op_name, is_mobile, tier, result)
+                }
+                .Guest { token } => settle_guest(mut e, mut progress[call], token, tier, result),
+                .Nobody => settle_fx(mut progress[call], tier, result),
+            }
+        }
+        // Every lease has an attempt, so nothing is left here; the pool still gets any back.
+        let now: i64 = now_ns()
+        std.Vec.drain_with(move leases) { move left =>
+            leech.pool.Pool.release_failure(mut e.pool, move left, .SchemaDrift, [], now)
+        }
+        if !progress.any({ p => p.outcome.is_none() }) { break }
+    }
+    save_accounts(mut e, used)?
+    let out: Vec<Result<Reply, str>> = []
+    for p in move progress {
+        match move p.outcome {
+            .Some(Result.Ok(reply)) => {
+                tally_saw_tier(mut t, reply.tier)
+                out.push(Result.Ok(reply))
+            }
+            .Some(Result.Err(why)) => out.push(Result.Err(why)),
+            .None => out.push(Result.Err("not sent")),
+        }
+    }
+    out
+}
+
+/// Sends every request, at most `max_concurrency` at once. Results line up with `attempts`.
+priv fn send_all(cfg: leech.config_store.LeechConfig, attempts: Vec<Attempt>) -> Vec<Result<leech.transport.HttpResponse, leech.transport.TransportError>>
+    needs { leech.transport.Transport, std.tasks.Tasks }
+{
+    let width: u64 = std.num.max<u64>(cfg.pool.max_concurrency.to_u64(), 1)
+    let fx_url: str = cfg.fallback.fxtwitter_url.clone()
+    std.tasks.for_n_bounded<Result<leech.transport.HttpResponse, leech.transport.TransportError>>(attempts.len(), width, |i: u64| {
+        try send_wire(fx_url, attempts[i].wire)
+    })
+}
+
+priv fn send_wire(fx_url: str, wire: Wire) -> leech.transport.HttpResponse
+    needs { leech.transport.Transport } fails { leech.transport.TransportError }
+{
+    match wire {
+        .X { request } => leech.transport.Transport.send(request)?,
+        .Fx { call } => match call {
+            .Status { id } => leech.transport.FxTwitterClient.fetch_status(fx_url, id)?,
+            .Thread { id } => leech.transport.FxTwitterClient.fetch_thread(fx_url, id)?,
+            .Profile { handle } => leech.transport.FxTwitterClient.fetch_profile(fx_url, handle)?,
+            .Statuses { handle, count, cursor } =>
+                leech.transport.FxTwitterClient.fetch_profile_statuses(fx_url, handle, count, cursor)?,
+            .Search { query, feed, count, cursor } =>
+                leech.transport.FxTwitterClient.fetch_search(fx_url, query, feed, count, cursor)?,
+        },
+    }
+}
+
+// ---- before sending ----
+
+/// Finds the first step of `call` that can go out now. A leased cookie goes on the end of
+/// `leases`.
+priv fn plan_attempt(
+    mut e: Engine,
+    call: Call,
+    at: u64,
+    mut p: Progress,
+    mut leases: Vec<leech.pool.CookieLease>,
+) -> Plan needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } {
+    while p.step < call.steps.len() {
+        let step: view Step = call.steps[p.step]
+        let made: Result<Plan, Refusal> = match step {
+            .Fx { call: fx } => Result.Ok(Plan.Send { attempt: fx_attempt(fx, at) }),
+            .Guest { op } => try guest_attempt(mut e, op, at),
+            .Cookie { op } => try cookie_attempt(mut e, call, op, step_tier(step), at, p, mut leases),
+        }
+        match move made {
+            .Ok(plan) => return plan,
+            .Err(refusal) => p.next_step(refusal.why),
+        }
+    }
+    Plan.GiveUp
+}
+
+priv fn fx_attempt(fx: FxCall, at: u64) -> Attempt {
+    Attempt {
+        call: at,
+        op_name: "",
+        is_mobile: false,
+        tier: "fxtwitter",
+        signer: Signer.Nobody,
+        wire: Wire.Fx { call: fx.clone() },
+    }
+}
+
+priv fn guest_attempt(mut e: Engine, op: XOp, at: u64) -> Plan
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal }
+{
+    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, false)?
+    let token: str = try { leech.pool.GuestTokenManager.get(mut e.guest, now_ns())? } catch {
+        err => fail refuse("guest token: $err")
+    }
+    push_header(mut request, "x-guest-token", token)
+    Plan.Send {
+        attempt: Attempt {
+            call: at,
+            op_name: op.name.clone(),
+            is_mobile: false,
+            tier: "guest",
+            signer: Signer.Guest { token },
+            wire: Wire.X { request },
+        },
+    }
+}
+
+priv fn cookie_attempt(
+    mut e: Engine,
+    call: Call,
+    op: XOp,
+    tier: str,
+    at: u64,
+    p: Progress,
+    mut leases: Vec<leech.pool.CookieLease>,
+) -> Plan needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    if p.tries >= MAX_COOKIE_TRIES { fail refuse(p.last_error) }
+    if e.account_ids.is_empty() { fail refuse("no cookies are configured") }
+    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, true)?
+    let excluded: Vec<str> = p.tried.clone()
+    if call.account is .Some(only) {
+        for id in e.account_ids {
+            if id != only { excluded.push(id.clone()) }
+        }
+    }
+    // Leased last: from here to the push nothing can fail, so no lease is lost.
+    let got: Result<leech.pool.CookieLease, leech.pool.PoolError> =
+        try leech.pool.Pool.acquire(mut e.pool, call.lane, op.name, excluded, now_ns())
+    match move got {
+        .Err(err) => {
+            if leases.len() > 0 { return Plan.Wait }
+            // A failed request says more than an empty pool does.
+            if p.tries > 0 { fail refuse(p.last_error) }
+            fail refuse("no cookie for ${op.name}: $err")
+        }
+        .Ok(lease) => {
+            push_header(mut request, "Cookie", "auth_token=${lease.auth_token}; ct0=${lease.ct0}")
+            push_header(mut request, "X-Csrf-Token", lease.ct0)
+            push_header(mut request, "X-Twitter-Auth-Type", "OAuth2Session")
+            leases.push(move lease)
+            Plan.Send {
+                attempt: Attempt {
+                    call: at,
+                    op_name: op.name.clone(),
+                    is_mobile: mobile_spec(op.name).is_some(),
+                    tier: tier.clone(),
+                    signer: Signer.Cookie,
+                    wire: Wire.X { request },
+                },
+            }
+        }
+    }
+}
+
+priv fn push_header(mut r: leech.transport.HttpRequest, name: str, value: str) {
+    r.headers.push(leech.transport.Header { name: name.clone(), value: value.clone() })
+}
+
+/// The request for `op` with everything but credentials. X refuses a POST without a transaction
+/// id, so one is required there; a GET goes out without it when it cannot be made.
+priv fn unsigned_request(mut e: Engine, op: XOp, may_bootstrap: bool) -> leech.transport.HttpRequest
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal }
+{
+    let mobile: Option<leech.registry.OpSpec> = mobile_spec(op.name)
+    let is_mobile: bool = mobile.is_some()
+    let spec: leech.registry.OpSpec = match move mobile {
+        .Some(s) => s,
+        .None => try { leech.registry.resolve(mut e.registry, mut e.store, op.name)? } catch {
+            err => fail refuse("looking up ${op.name}: $err")
+        },
+    }
+    let method: str = leech.registry.request_method(spec)
+    let is_post: bool = method == "POST"
+    let url: str = leech.registry.build_graphql_url(spec, op.variables, true)
+    let path: str = "/i/api/graphql/${spec.query_id}/${spec.op_name}"
+    if is_mobile {
+        url = "${MOBILE_GRAPHQL_BASE}${url[leech.registry.GRAPHQL_BASE_URL.len()..url.len()]}"
+        path = "/graphql/${spec.query_id}/${spec.op_name}"
+    }
+    let bearer: str = (leech.registry.bearer_token(mut e.store) ?? .None) ?? leech.pool.WEB_BEARER
+    let agent: str = (leech.registry.user_agent(mut e.store) ?? .None) ?? FALLBACK_USER_AGENT
+    let request = leech.transport.HttpRequest {
+        method: method.clone(),
+        url,
+        headers: [],
+        body: if is_post { Option.Some(leech.registry.build_graphql_body(spec, op.variables)) } else { .None },
+        timeout_ms: REQUEST_TIMEOUT_MS,
+    }
+    push_header(mut request, "Authorization", "Bearer $bearer")
+    push_header(mut request, "User-Agent", agent)
+    push_header(mut request, "Accept", "*/*")
+    push_header(mut request, "Accept-Language", "en-US,en;q=0.9")
+    push_header(mut request, "Origin", "https://x.com")
+    push_header(mut request, "Referer", "https://x.com/")
+    push_header(mut request, "X-Twitter-Active-User", "yes")
+    push_header(mut request, "X-Twitter-Client-Language", "en")
+    if is_post { push_header(mut request, "Content-Type", "application/json") }
+    match (try transaction_id(mut e, method, path, may_bootstrap)) {
+        .Ok(id) => push_header(mut request, "x-client-transaction-id", id),
+        .Err(why) => if is_post { fail refuse("transaction id: $why") },
+    }
+    request
+}
+
+/// Signs `method path`, fetching signing material when it is missing or old and `may_bootstrap`.
+priv fn transaction_id(mut e: Engine, method: str, path: str, may_bootstrap: bool) -> str
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { leech.txid.TxIdError }
+{
+    let now_sec: i64 = now_ns() / NS_PER_SEC
+    if may_bootstrap && leech.txid.TxIdGenerator.is_stale(e.txid, now_sec) {
+        leech.txid.ensure_ready(mut e.txid, now_sec)?
+        // Losing the saved copy only costs the next run a bootstrap.
+        leech.txid.save_cached(e.txid, mut e.store) ?? ()
+    }
+    leech.txid.generate(mut e.txid, method, path, now_sec)?
+}
+
+// ---- after sending ----
+
+/// Whether an X response carries usable data and no account-level failure.
+/// X reports many auth/lock/rate-limit failures as HTTP 200 with `"data":{"user":{}},"errors":[...]`.
+priv fn has_data(resp: leech.transport.HttpResponse) -> bool {
+    if resp.status != 200 { return false }
+    if resp.body.contains("\"errors\"") {
+        let kind: leech.pool.FailureKind = leech.pool.classify_x_error(resp.status, resp.body)
+        if kind is .AuthDead || kind is .Challenged || kind is .RateLimited {
+            return false
+        }
+    }
+    let .Ok(doc) = try std.json.Doc.parse(resp.body) else { return false }
+    let root = doc.root()
+    let .Some(data) = root.get("data") else { return false }
+    // Empty data without errors is an answer: nothing exists under that id.
+    data.is_object() && (data.len() > 0 || root.get("errors").is_none())
+}
+
+priv fn settle_cookie(
+    mut e: Engine,
+    mut t: Tally,
+    mut p: Progress,
+    move lease: leech.pool.CookieLease,
+    op_name: str,
+    is_mobile: bool,
+    tier: str,
+    result: Result<leech.transport.HttpResponse, leech.transport.TransportError>,
+) needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } {
+    let account: str = lease.account_id.clone()
+    let now: i64 = now_ns()
+    match result {
+        .Err(err) => {
+            leech.pool.Pool.release_failure(mut e.pool, move lease, .Transient, [], now)
+            p.tries += 1
+            p.tried.push(account)
+            p.last_error = "$op_name: $err"
+        }
+        .Ok(resp) => {
+            if has_data(resp) {
+                let rotated: Option<str> = leech.pool.Pool.release_success(mut e.pool, move lease, resp.headers, resp.latency_ms, now)
+                if rotated is .Some(ct0) { save_ct0(e, mut t, account, ct0) }
+                p.outcome = Option.Some(Result.Ok(Reply { tier: tier.clone(), body: resp.body.clone() }))
+                return
+            }
+            let kind: leech.pool.FailureKind = leech.pool.classify_x_error(resp.status, resp.body)
+            leech.pool.Pool.release_failure(mut e.pool, move lease, kind, resp.headers, now)
+            p.last_error = "$op_name: HTTP ${resp.status} ($kind)"
+            if kind is .SchemaDrift {
+                // The cookie is fine; the query id is not. Look it up once, then give up on it.
+                let why: str = p.last_error.clone()
+                if is_mobile || p.refreshed {
+                    p.next_step(why)
+                    return
+                }
+                p.refreshed = true
+                if !refresh_op(mut e, op_name, now) { p.next_step(why) }
+                return
+            }
+            p.tries += 1
+            p.tried.push(account)
+        }
+    }
+}
+
+/// Looks `op_name` up in X's live scripts, which can take over a hundred requests, so at most once
+/// per [[REFRESH_EVERY_NS]]. `true` means a retry is worthwhile.
+priv fn refresh_op(mut e: Engine, op_name: str, now: i64) -> bool
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs }
+{
+    e.refreshed.retain({ r => now - r.1 < REFRESH_EVERY_NS })
+    // Another call in this wave has just done it.
+    if e.refreshed.any({ r => r.0 == op_name }) { return true }
+    e.refreshed.push((op_name.clone(), now))
+    let found = try leech.registry.refresh_from_live_x(mut e.registry, mut e.store, op_name)
+    found is .Ok(_)
+}
+
+/// Keeps a rotated `ct0` in the cookie file. The pool already uses it.
+priv fn save_ct0(e: Engine, mut t: Tally, account: str, ct0: str) needs { std.sys.Fs } {
+    let .Some(path) = e.cookies_path else { return }
+    try { leech.config_store.update_cookie_ct0(path, account, ct0)? } catch {
+        // The error names the file and account, never the token.
+        err => tally_warn(mut t, "could not save the rotated ct0: $err")
+    }
+}
+
+priv fn settle_guest(
+    mut e: Engine,
+    mut p: Progress,
+    token: str,
+    tier: str,
+    result: Result<leech.transport.HttpResponse, leech.transport.TransportError>,
+) {
+    match result {
+        .Err(err) => p.next_step("guest: $err"),
+        .Ok(resp) => {
+            leech.pool.GuestTokenManager.observe(mut e.guest, token, resp.status, resp.headers)
+            // Guests cannot see restricted posts, which X answers with an "unavailable" stub.
+            if has_data(resp) && !resp.body.contains("\"TweetUnavailable\"") {
+                p.outcome = Option.Some(Result.Ok(Reply { tier: tier.clone(), body: resp.body.clone() }))
+            } else {
+                p.next_step("guest: HTTP ${resp.status}")
+            }
+        }
+    }
+}
+
+priv fn settle_fx(
+    mut p: Progress,
+    tier: str,
+    result: Result<leech.transport.HttpResponse, leech.transport.TransportError>,
+) {
+    match result {
+        .Err(err) => p.next_step("fxtwitter: $err"),
+        .Ok(resp) => {
+            // 401 and 404 are answers too: a private or missing post. The parser reads them.
+            if resp.status == 200 || resp.status == 401 || resp.status == 404 {
+                p.outcome = Option.Some(Result.Ok(Reply { tier: tier.clone(), body: resp.body.clone() }))
+            } else {
+                p.next_step("fxtwitter: HTTP ${resp.status}")
+            }
+        }
+    }
+}
+
+/// Saves health and quotas of the accounts just used, so the next run starts from them.
+priv fn save_accounts(mut e: Engine, ids: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { EngineError } {
+    let now: i64 = now_ns()
+    for id in ids {
+        try { leech.pool.Pool.save_account(e.pool, id, mut e.store, now)? } catch { err => fail store_failure(err) }
+    }
+}
+
+/// The scheduler settings `cfg` asks for. The read reserve never takes more than half the cookies,
+/// or background work on a small pool could never run.
+priv fn new_pool(cfg: leech.config_store.LeechConfig, accounts: Vec<leech.model.CookieAccount>) -> leech.pool.Pool {
+    leech.pool.Pool.new(accounts, leech.pool.PoolSchedulerConfig {
+        park_at_remaining: cfg.pool.park_at_remaining,
+        read_lane_reserve: std.num.min<u32>(cfg.pool.read_lane_reserve, (accounts.len() / 2).to_u32()),
+        max_in_flight_per_cookie: std.num.max<u32>(cfg.pool.max_in_flight_per_cookie, 1),
+    })
+}

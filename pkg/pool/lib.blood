@@ -1,0 +1,488 @@
+/// Hands out cookies one request at a time.
+///
+/// A worker calls [[Pool.acquire]] when it is ready to send, so work flows to whichever cookie is
+/// free. The answer is a [[CookieLease]], a linear value: the compiler refuses code that loses one
+/// without calling [[Pool.release_success]] or [[Pool.release_failure]].
+///
+/// Every `now_ns` here is wall-clock time in nanoseconds since the Unix epoch, because it is
+/// compared with X's `x-rate-limit-reset`. A monotonic clock reading would never match it.
+namespace leech.pool
+
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const NS_PER_MS: i64 = 1_000_000
+/// Wait after the 1st, 2nd, 3rd and every later transient error in a row.
+priv const BACKOFF_SEC: [i64; 4] = [2, 5, 15, 60]
+
+/// Health of one cookie, across all its buckets.
+@derive(Eq, Show)
+pub enum AccountState {
+    Healthy,
+    /// Transient errors. Eligible again once `backoff_until_ns` has passed.
+    Degraded { consecutive_errors: u32, backoff_until_ns: i64 },
+    /// X asked for a login check. Quarantined until `until_ns`, then tried as `Degraded`.
+    Challenged { until_ns: i64, reason: str },
+    /// The session is revoked or suspended. Nothing in the pool brings it back.
+    Dead { reason: str, since_ns: i64 },
+}
+
+/// Rate-limit window of one `(account, bucket)` pair.
+@derive(Copy, Eq, Show)
+pub struct BucketState {
+    pub limit: u32
+    pub remaining: u32
+    /// Unix second the window resets at, or 0 while unknown.
+    pub reset_epoch: i64
+    pub in_flight: u32
+    pub parked_until_ns: i64
+    /// Moving average latency, or 0 before the first measurement.
+    pub ewma_ms: u64
+}
+
+/// Permission to send one request with one cookie. Consume it with [[Pool.release_success]] or
+/// [[Pool.release_failure]].
+pub linear struct CookieLease {
+    pub account_id: str
+    pub auth_token: str
+    pub ct0: str
+    pub bucket: str
+    pub acquired_at_ns: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolSchedulerConfig {
+    /// A bucket is parked once this many requests are left in its window.
+    pub park_at_remaining: u32 = 2
+    /// Healthy, idle read cookies that `Bulk` work must leave alone.
+    pub read_lane_reserve: u32 = 2
+    /// Requests one cookie may have open at once, over all buckets.
+    pub max_in_flight_per_cookie: u32 = 2
+    /// Requests per window assumed until X reports the real limit.
+    pub default_bucket_limit: u32 = 50
+    pub challenge_quarantine_ns: i64 = 1_800_000_000_000
+    /// Longest park, and the length assumed for a window whose reset is unknown.
+    pub max_park_ns: i64 = 900_000_000_000
+}
+
+@derive(Eq, Show)
+pub enum PoolError {
+    /// No cookie serves this lane, or all that do are dead.
+    NoUsableAccounts { lane: leech.model.TaskLane },
+    /// Every cookie for the lane is busy, parked, backing off or excluded.
+    PoolExhausted { bucket: str, retry_after_sec: u64, earliest_reset_ns: i64 },
+    /// A cookie is free, but `Bulk` would dip into the reserve kept for `Read`.
+    ReadLaneReserved { bucket: str },
+}
+
+priv struct AccountSlot {
+    priv id: str,
+    priv auth_token: str,
+    priv ct0: str,
+    priv reads: bool,
+    priv bulks: bool,
+    priv state: AccountState,
+    /// Leases out over all buckets.
+    priv in_flight: u32,
+    /// `Pool.seq` at the last lease, for least-recently-used ties.
+    priv last_used: u64,
+    /// Indexed by bucket number; grows when a bucket is first used.
+    priv buckets: Vec<BucketState>,
+}
+
+/// The cookies and what is known about each.
+pub struct Pool {
+    priv accounts: Vec<AccountSlot>,
+    priv index: Map<str, u64>,
+    priv bucket_ids: Map<str, u64>,
+    priv cfg: PoolSchedulerConfig,
+    priv seq: u64,
+}
+
+/// A pool over `accounts`, all healthy. An account with no `tasks` serves both lanes. A repeated id
+/// keeps its first entry.
+pub fn Pool.new(accounts: Vec<leech.model.CookieAccount>, cfg: PoolSchedulerConfig) -> Pool {
+    let slots: Vec<AccountSlot> = []
+    let index: Map<str, u64> = Map.new()
+    for a in accounts {
+        if index.lookup(a.id).is_some() { continue }
+        index.insert(a.id.clone(), slots.len())
+        slots.push(AccountSlot {
+            id: a.id.clone(),
+            auth_token: a.auth_token.clone(),
+            ct0: a.ct0.clone(),
+            reads: a.tasks.len() == 0 || a.tasks.contains("read"),
+            bulks: a.tasks.len() == 0 || a.tasks.contains("bulk"),
+            state: AccountState.Healthy,
+            in_flight: 0,
+            last_used: 0,
+            buckets: [],
+        })
+    }
+    Pool { accounts: slots, index, bucket_ids: Map.new(), cfg, seq: 0 }
+}
+
+priv fn serves(a: AccountSlot, lane: leech.model.TaskLane) -> bool {
+    match lane {
+        .Read => a.reads,
+        .Bulk => a.bulks,
+    }
+}
+
+/// Whether the account's health allows a lease at `now_ns`.
+priv fn health_allows(state: AccountState, now_ns: i64) -> bool {
+    match state {
+        .Healthy => true,
+        .Degraded { backoff_until_ns, .. } => backoff_until_ns <= now_ns,
+        .Challenged { .. } => false,
+        .Dead { .. } => false,
+    }
+}
+
+/// When a challenge or backoff ends, or 0 when health does not hold the account back.
+priv fn health_ready_ns(state: AccountState) -> i64 {
+    match state {
+        .Degraded { backoff_until_ns, .. } => backoff_until_ns,
+        .Challenged { until_ns, .. } => until_ns,
+        _ => 0,
+    }
+}
+
+/// Moves an account whose quarantine is over to `Degraded` with its backoff spent, so one request
+/// may test it and one more failure sends it back.
+priv fn refresh_health(mut a: AccountSlot, now_ns: i64) {
+    let over: Option<i64> = match a.state {
+        .Challenged { until_ns, .. } => if until_ns <= now_ns { .Some(until_ns) } else { .None },
+        _ => .None,
+    }
+    if over is .Some(until_ns) {
+        a.state = AccountState.Degraded { consecutive_errors: 1, backoff_until_ns: until_ns }
+    }
+}
+
+/// Starts a new window when the known reset has passed, or when a park without a known reset ends.
+/// Requests still open may land in the new window, so they stay deducted.
+priv fn refresh_bucket(mut b: BucketState, now_ns: i64, park_at: u32) {
+    let reset_passed: bool = b.reset_epoch > 0 && b.reset_epoch * NS_PER_SEC <= now_ns
+    let park_over: bool = b.reset_epoch == 0 && b.parked_until_ns > 0 && b.parked_until_ns <= now_ns && b.remaining <= park_at
+    if reset_passed || park_over {
+        b.remaining = b.limit.saturating_sub(b.in_flight)
+        b.reset_epoch = 0
+    }
+    // Forget a finished park, or `park_over` would take it for the end of a later one.
+    if b.parked_until_ns <= now_ns { b.parked_until_ns = 0 }
+}
+
+/// The number of `bucket`, giving it one on first use.
+priv fn bucket_number(mut p: Pool, bucket: str) -> u64 {
+    if p.bucket_ids.lookup(bucket) is .Some(n) { return n }
+    let n: u64 = p.bucket_ids.len()
+    p.bucket_ids.insert(bucket.clone(), n)
+    n
+}
+
+/// Makes sure `a` tracks bucket number `n`.
+priv fn grow_buckets(mut a: AccountSlot, n: u64, limit: u32) {
+    while a.buckets.len() <= n {
+        a.buckets.push(BucketState { limit, remaining: limit, reset_epoch: 0, in_flight: 0, parked_until_ns: 0, ewma_ms: 0 })
+    }
+}
+
+/// Whether `a` counts toward the read reserve: it serves reads, is usable, and has nothing open.
+priv fn is_untouched(a: AccountSlot, now_ns: i64) -> bool {
+    a.reads && a.in_flight == 0 && health_allows(a.state, now_ns)
+}
+
+/// Whether `a` is a better pick than `b` for bucket number `n`: fewest open requests, then the
+/// largest share of its window left, then the lowest latency, then the longest unused.
+priv fn is_better(a: AccountSlot, b: AccountSlot, n: u64) -> bool {
+    if a.in_flight != b.in_flight { return a.in_flight < b.in_flight }
+    let x: BucketState = a.buckets[n]
+    let y: BucketState = b.buckets[n]
+    // x.remaining / x.limit against y.remaining / y.limit, without dividing.
+    let left: u64 = x.remaining.to_u64() * y.limit.to_u64()
+    let right: u64 = y.remaining.to_u64() * x.limit.to_u64()
+    if left != right { return left > right }
+    if x.ewma_ms != y.ewma_ms { return x.ewma_ms < y.ewma_ms }
+    a.last_used < b.last_used
+}
+
+/// Leases the best cookie for one request in `bucket`, skipping `exclude_ids` (the cookies this
+/// request already failed on). The request is counted against the window at once, so concurrent
+/// workers cannot overrun it.
+///
+/// `Bulk` is refused when it would leave fewer than `read_lane_reserve` idle read cookies. A pool
+/// whose read cookies number no more than the reserve therefore runs `Bulk` only on cookies
+/// configured for `bulk` alone.
+pub fn Pool.acquire(
+    mut p: Pool,
+    lane: leech.model.TaskLane,
+    bucket: str,
+    exclude_ids: [str],
+    now_ns: i64,
+) -> CookieLease fails { PoolError } {
+    let n: u64 = bucket_number(mut p, bucket)
+    let cfg: PoolSchedulerConfig = p.cfg
+    let untouched: u32 = 0
+    for a in mut p.accounts {
+        grow_buckets(mut a, n, cfg.default_bucket_limit)
+        refresh_health(mut a, now_ns)
+        refresh_bucket(mut a.buckets[n], now_ns, cfg.park_at_remaining)
+        if is_untouched(a, now_ns) { untouched += 1 }
+    }
+
+    let best: Option<u64> = .None
+    let any_alive: bool = false
+    let held_for_reads: bool = false
+    let earliest_ns: i64 = std.i64.MAX
+    for i in 0..p.accounts.len() {
+        if !serves(p.accounts[i], lane) || p.accounts[i].state is .Dead { .. } { continue }
+        any_alive = true
+        let b: BucketState = p.accounts[i].buckets[n]
+        let window_ns: i64 = if b.remaining <= cfg.park_at_remaining { b.reset_epoch * NS_PER_SEC } else { 0 }
+        let ready_ns: i64 = std.num.max<i64>(health_ready_ns(p.accounts[i].state), std.num.max<i64>(b.parked_until_ns, window_ns))
+        earliest_ns = std.num.min<i64>(earliest_ns, std.num.max<i64>(ready_ns, now_ns))
+
+        if !health_allows(p.accounts[i].state, now_ns) { continue }
+        if b.parked_until_ns > now_ns || b.remaining <= cfg.park_at_remaining { continue }
+        if p.accounts[i].in_flight >= cfg.max_in_flight_per_cookie { continue }
+        if contains_id(exclude_ids, p.accounts[i].id) { continue }
+        if lane is .Bulk && p.accounts[i].reads {
+            let left: u32 = if is_untouched(p.accounts[i], now_ns) { untouched - 1 } else { untouched }
+            if left < cfg.read_lane_reserve {
+                held_for_reads = true
+                continue
+            }
+        }
+        let wins: bool = match best {
+            .Some(j) => is_better(p.accounts[i], p.accounts[j], n),
+            .None => true,
+        }
+        if wins { best = .Some(i) }
+    }
+
+    let .Some(at) = best else {
+        if !any_alive { fail PoolError.NoUsableAccounts { lane } }
+        if held_for_reads { fail PoolError.ReadLaneReserved { bucket: bucket.clone() } }
+        let wait_ns: i64 = earliest_ns - now_ns
+        let retry_after_sec: u64 = std.num.max<i64>((wait_ns + NS_PER_SEC - 1) / NS_PER_SEC, 1).to_u64()
+        fail PoolError.PoolExhausted { bucket: bucket.clone(), retry_after_sec, earliest_reset_ns: earliest_ns }
+    }
+    p.seq += 1
+    p.accounts[at].last_used = p.seq
+    p.accounts[at].in_flight += 1
+    p.accounts[at].buckets[n].in_flight += 1
+    p.accounts[at].buckets[n].remaining -= 1
+    CookieLease {
+        account_id: p.accounts[at].id.clone(),
+        auth_token: p.accounts[at].auth_token.clone(),
+        ct0: p.accounts[at].ct0.clone(),
+        bucket: bucket.clone(),
+        acquired_at_ns: now_ns,
+    }
+}
+
+priv fn contains_id(ids: [str], id: str) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// The `(account, bucket)` numbers a lease was taken from, after giving its slot back.
+priv fn return_slot(mut p: Pool, account_id: str, bucket: str) -> Option<(u64, u64)> {
+    let .Some(i) = p.index.lookup(account_id) else { return .None }
+    let .Some(n) = p.bucket_ids.lookup(bucket) else { return .None }
+    if n >= p.accounts[i].buckets.len() { return .None }
+    p.accounts[i].in_flight = p.accounts[i].in_flight.saturating_sub(1)
+    p.accounts[i].buckets[n].in_flight = p.accounts[i].buckets[n].in_flight.saturating_sub(1)
+    .Some((i, n))
+}
+
+priv fn header_i64(headers: [leech.transport.Header], name: str) -> Option<i64> {
+    let .Some(text) = leech.transport.header_get(headers, name) else { return .None }
+    try { .Some(std.num.parse_i64(text.trim())?) } catch { _ => .None }
+}
+
+/// Folds X's `x-rate-limit-*` headers into `b`. Responses arrive out of order, so an answer from an
+/// older window is ignored, and within one window `remaining` only goes down. Requests still open
+/// are deducted: X may not have counted them yet.
+priv fn apply_headers(mut b: BucketState, headers: [leech.transport.Header], now_ns: i64, max_park_ns: i64) {
+    let reset: Option<i64> = header_i64(headers, "x-rate-limit-reset")
+    let new_window: bool = false
+    if reset is .Some(raw) {
+        let now_sec: i64 = now_ns / NS_PER_SEC
+        let at: i64 = std.num.min<i64>(raw, now_sec + max_park_ns / NS_PER_SEC)
+        if at <= now_sec || at < b.reset_epoch { return }
+        new_window = at > b.reset_epoch
+        b.reset_epoch = at
+    }
+    if header_i64(headers, "x-rate-limit-limit") is .Some(limit) {
+        if limit > 0 && limit <= 1_000_000 { b.limit = limit.to_u32() }
+    }
+    if header_i64(headers, "x-rate-limit-remaining") is .Some(raw) {
+        let capped: u32 = std.num.clamp<i64>(raw, 0, b.limit.to_i64()).to_u32()
+        let left: u32 = capped.saturating_sub(b.in_flight)
+        b.remaining = if new_window { left } else { std.num.min<u32>(b.remaining, left) }
+    }
+    b.remaining = std.num.min<u32>(b.remaining, b.limit)
+}
+
+/// Parks `b` until its window resets when it is down to `park_at` requests.
+priv fn park_if_low(mut b: BucketState, now_ns: i64, cfg: PoolSchedulerConfig) {
+    if b.remaining > cfg.park_at_remaining { return }
+    let until: i64 = if b.reset_epoch > 0 { b.reset_epoch * NS_PER_SEC } else { now_ns + cfg.max_park_ns }
+    b.parked_until_ns = std.num.max<i64>(b.parked_until_ns, until)
+}
+
+priv fn record_latency(mut b: BucketState, latency_ms: u64) {
+    let sample: u64 = std.num.max<u64>(latency_ms, 1)
+    b.ewma_ms = if b.ewma_ms == 0 { sample } else { (b.ewma_ms * 7 + sample) / 8 }
+}
+
+/// The `ct0` a response sets, if any.
+priv fn rotated_ct0(headers: [leech.transport.Header]) -> Option<str> {
+    for cookie in leech.transport.header_get_all(headers, "set-cookie") {
+        let text: str = cookie.trim()
+        if !text.starts_with("ct0=") { continue }
+        let end: u64 = text.find(";") ?? text.len()
+        let value: str = text[4..end].clone()
+        if is_token(value) { return .Some(value) }
+    }
+    .None
+}
+
+/// Whether `s` is non-empty ASCII letters and digits, the only shape a `ct0` has.
+priv fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !ok { return false }
+    }
+    s.len() > 0
+}
+
+/// Ends a lease whose request worked. Returns the new `ct0` when X rotated it: the pool already
+/// uses it, and the caller should persist it.
+pub fn Pool.release_success(
+    mut p: Pool,
+    move lease: CookieLease,
+    headers: [leech.transport.Header],
+    latency_ms: u64,
+    now_ns: i64,
+) -> Option<str> {
+    let CookieLease { account_id, auth_token: _, ct0: _, bucket, acquired_at_ns: _ } = move lease
+    let cfg: PoolSchedulerConfig = p.cfg
+    let .Some((i, n)) = return_slot(mut p, account_id, bucket) else { return .None }
+    apply_headers(mut p.accounts[i].buckets[n], headers, now_ns, cfg.max_park_ns)
+    park_if_low(mut p.accounts[i].buckets[n], now_ns, cfg)
+    record_latency(mut p.accounts[i].buckets[n], latency_ms)
+    // A late success says nothing about a challenge or revocation another request has seen since.
+    if p.accounts[i].state is .Degraded { .. } {
+        p.accounts[i].state = AccountState.Healthy
+    }
+    let .Some(fresh) = rotated_ct0(headers) else { return .None }
+    if fresh == p.accounts[i].ct0 { return .None }
+    p.accounts[i].ct0 = fresh.clone()
+    .Some(fresh)
+}
+
+/// Ends a lease whose request failed, charging the bucket or the cookie according to `kind`.
+pub fn Pool.release_failure(
+    mut p: Pool,
+    move lease: CookieLease,
+    kind: FailureKind,
+    headers: [leech.transport.Header],
+    now_ns: i64,
+) {
+    let CookieLease { account_id, auth_token: _, ct0: _, bucket, acquired_at_ns } = move lease
+    let cfg: PoolSchedulerConfig = p.cfg
+    let .Some((i, n)) = return_slot(mut p, account_id, bucket) else { return }
+    apply_headers(mut p.accounts[i].buckets[n], headers, now_ns, cfg.max_park_ns)
+    let jitter: u64 = std.rand.splitmix_word(p.seq, i)
+    match kind {
+        .RateLimited => park_rate_limited(mut p.accounts[i].buckets[n], jitter, now_ns, cfg),
+        .AuthDead => {
+            if !(p.accounts[i].state is .Dead { .. }) {
+                p.accounts[i].state = AccountState.Dead { reason: "X rejected the session", since_ns: now_ns }
+            }
+        },
+        .Challenged => {
+            if !(p.accounts[i].state is .Dead { .. }) {
+                p.accounts[i].state = AccountState.Challenged {
+                    until_ns: now_ns + cfg.challenge_quarantine_ns,
+                    reason: "X asked for an account check",
+                }
+            }
+        },
+        .Transient => {
+            let elapsed_ms: i64 = std.num.max<i64>(now_ns - acquired_at_ns, 0) / NS_PER_MS
+            record_latency(mut p.accounts[i].buckets[n], elapsed_ms.to_u64())
+            degrade(mut p.accounts[i], jitter, now_ns)
+        },
+        .SchemaDrift => {},
+    }
+    park_if_low(mut p.accounts[i].buckets[n], now_ns, cfg)
+}
+
+/// Parks a bucket X refused until 2 to 5 s after its reset, at most `max_park_ns` from now.
+priv fn park_rate_limited(mut b: BucketState, jitter: u64, now_ns: i64, cfg: PoolSchedulerConfig) {
+    b.remaining = 0
+    let limit_ns: i64 = now_ns + cfg.max_park_ns
+    let reset_ns: i64 = if b.reset_epoch > 0 { b.reset_epoch * NS_PER_SEC } else { limit_ns }
+    let slack_ns: i64 = 2 * NS_PER_SEC + (jitter % 3_000_000_000).to_i64()
+    b.parked_until_ns = std.num.max<i64>(b.parked_until_ns, std.num.min<i64>(reset_ns + slack_ns, limit_ns))
+}
+
+/// One more transient error: the next step of the backoff ladder plus up to a quarter of jitter.
+priv fn degrade(mut a: AccountSlot, jitter: u64, now_ns: i64) {
+    let errors: Option<u32> = match a.state {
+        .Healthy => .Some(1),
+        .Degraded { consecutive_errors, .. } => .Some(consecutive_errors.saturating_add(1)),
+        _ => .None,
+    }
+    let .Some(count) = errors else { return }
+    let step: u64 = std.num.min<u64>(count.to_u64(), 4) - 1
+    let base_ns: i64 = BACKOFF_SEC[step] * NS_PER_SEC
+    let extra_ns: i64 = (jitter % (base_ns / 4).to_u64()).to_i64()
+    a.state = AccountState.Degraded { consecutive_errors: count, backoff_until_ns: now_ns + base_ns + extra_ns }
+}
+
+/// Accounts as `(total, healthy, degraded, challenged, dead)`. An expired quarantine counts as
+/// challenged until the next [[Pool.acquire]] looks at it.
+pub fn Pool.status_summary(p: Pool) -> (u64, u64, u64, u64, u64) {
+    let healthy: u64 = 0
+    let degraded: u64 = 0
+    let challenged: u64 = 0
+    let dead: u64 = 0
+    for a in p.accounts {
+        match a.state {
+            .Healthy => { healthy += 1 },
+            .Degraded { .. } => { degraded += 1 },
+            .Challenged { .. } => { challenged += 1 },
+            .Dead { .. } => { dead += 1 },
+        }
+    }
+    (p.accounts.len(), healthy, degraded, challenged, dead)
+}
+
+/// The health of account `id`, or `.None` for an unknown id.
+pub fn Pool.account_state(p: Pool, id: str) -> Option<AccountState> {
+    match p.index.lookup(id) {
+        .Some(i) => .Some(p.accounts[i].state.clone()),
+        .None => .None,
+    }
+}
+
+/// The window of `bucket` on account `id`, or `.None` when either is unknown.
+pub fn Pool.bucket_state(p: Pool, id: str, bucket: str) -> Option<BucketState> {
+    let .Some(i) = p.index.lookup(id) else { return .None }
+    let .Some(n) = p.bucket_ids.lookup(bucket) else { return .None }
+    if n < p.accounts[i].buckets.len() { .Some(p.accounts[i].buckets[n]) } else { .None }
+}
+
+/// Makes account `id` healthy again, for a cookie that has been checked or replaced. `false` for an
+/// unknown id.
+pub fn Pool.clear_health(mut p: Pool, id: str) -> bool {
+    let .Some(i) = p.index.lookup(id) else { return false }
+    p.accounts[i].state = AccountState.Healthy
+    true
+}

@@ -1,0 +1,82 @@
+/// Feed deduplication: every post and user appears once, in first-seen order.
+///
+/// Ids come off the network, so the indexes are `std.SecureMap`s keyed by the caller's `SipKey`.
+namespace leech.engine
+
+/// Folds a second sighting of a post into the first one. Flags are sticky, and a fuller copy
+/// (available over tombstone, full article over preview) replaces the poorer one.
+pub fn merge_post(mut into: leech.model.Post, move other: leech.model.Post) {
+    let pinned = into.is_pinned || other.is_pinned
+    let truncated = into.quote_truncated_at_max_depth && other.quote_truncated_at_max_depth
+    if post_richness(other) > post_richness(into) {
+        into = other
+    }
+    into.is_pinned = pinned
+    into.quote_truncated_at_max_depth = truncated
+}
+
+/// Orders two copies of one post by how much content they carry.
+priv fn post_richness(p: leech.model.Post) -> u64 {
+    let score: u64 = 0
+    if p.status is .Available { score += 4 }
+    if p.article is .Some(a) {
+        score += 1
+        if a.is_full_content { score += 2 }
+    }
+    score
+}
+
+/// Returns `posts` with one entry per id, in first-seen order. `is_pinned` survives the merge
+/// whichever copy carried it.
+pub fn dedup_feed(move posts: Vec<leech.model.Post>, key: std.crypto.SipKey) -> Vec<leech.model.Post> {
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let out: Vec<leech.model.Post> = Vec.with_capacity(posts.len())
+    for p in move posts {
+        if index.get_cloned(p.id) is .Some(at) {
+            merge_post(mut out[at], move p)
+        } else {
+            index.insert(p.id.clone(), out.len())
+            out.push(move p)
+        }
+    }
+    out
+}
+
+/// Returns `users` with one entry per id; the most recently fetched copy wins.
+pub fn dedup_users(move users: Vec<leech.model.User>, key: std.crypto.SipKey) -> Vec<leech.model.User> {
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let out: Vec<leech.model.User> = Vec.with_capacity(users.len())
+    for u in move users {
+        if index.get_cloned(u.id) is .Some(at) {
+            if u.fetched_at_ns > out[at].fetched_at_ns { out[at] = u }
+        } else {
+            index.insert(u.id.clone(), out.len())
+            out.push(move u)
+        }
+    }
+    out
+}
+
+/// Returns `ids` without repeats or empty strings, in first-seen order.
+pub fn dedup_ids(ids: [str], key: std.crypto.SipKey) -> Vec<str> {
+    let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if id.is_empty() || seen.contains(id) { continue }
+        seen.insert(id.clone(), ())
+        out.push(id.clone())
+    }
+    out
+}
+
+/// Compares two snowflake ids numerically without parsing: a longer decimal string is larger.
+/// Ids carry no leading zeros, so this holds past 64 bits too.
+pub fn compare_ids(a: str, b: str) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.text.cmp(a, b)
+}
+
+/// Reports whether `a` is a strictly newer snowflake than `b`.
+pub fn id_is_newer(a: str, b: str) -> bool {
+    compare_ids(a, b) is .Greater
+}

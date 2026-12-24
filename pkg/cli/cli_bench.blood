@@ -1,0 +1,82 @@
+/// Benchmarks for the output formats. Run with `blood bench pkg/cli`.
+namespace leech.cli
+
+priv fn bench_feed() -> leech.model.FeedResult {
+    let ids: Vec<str> = []
+    let posts: Vec<leech.model.Post> = []
+    for i in 0..100 {
+        let id: str = "${1_900_000_000_000_000_000 + i}"
+        ids.push(id.clone())
+        posts.push(leech.model.Post {
+            id: id.clone(),
+            author_id: "a1",
+            author_handle: "alice",
+            author_name: "Alice",
+            text: "a post of ordinary length, long enough to live on the heap\nwith a second line",
+            created_at: "2026-01-01T00:00:00Z",
+            created_at_epoch: 0,
+            lang: .None,
+            conversation_id: id,
+            in_reply_to_id: .None,
+            in_reply_to_user_id: .None,
+            is_pinned: false,
+            is_retweet: false,
+            retweeted_id: .None,
+            quoted_id: .None,
+            quote_truncated_at_max_depth: false,
+            status: leech.model.PostStatus.Available,
+            metrics: leech.model.empty_metrics(),
+            media: [],
+            urls: [],
+            hashtags: [],
+            mentions: [],
+            article: .None,
+            poll: .None,
+            card: .None,
+            source_tier: "guest",
+            fetched_at_ns: 0,
+        })
+    }
+    leech.model.FeedResult {
+        item_ids: ids,
+        posts,
+        users: [],
+        threads: [],
+        meta: leech.model.FeedMeta {
+            target: "@alice",
+            next_cursor: .None,
+            prev_cursor: .None,
+            newest_id: .None,
+            oldest_id: .None,
+            api_calls_used: 1,
+            cache_hits: 0,
+            source_tiers: ["guest"],
+            partial: false,
+            warning: .None,
+        },
+    }
+}
+
+/// Encodes 100 posts as one JSON object.
+pub fn bench_format_json_100(mut b: std.perf.Bencher) -> u64 {
+    let feed = bench_feed()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(format_feed(feed, .Json, false).len()) }
+    acc
+}
+
+/// Encodes 100 posts as JSON lines.
+pub fn bench_format_ndjson_100(mut b: std.perf.Bencher) -> u64 {
+    let feed = bench_feed()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(format_feed(feed, .Ndjson, false).len()) }
+    acc
+}
+
+/// Renders 100 posts as terminal lines.
+pub fn bench_format_compact_100(mut b: std.perf.Bencher) -> u64 {
+    let feed = bench_feed()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(format_feed(feed, .Compact, false).len()) }
+    acc
+}

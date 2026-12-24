@@ -1,0 +1,87 @@
+/// Benchmarks for the engine's pure hot paths. Run with `blood bench pkg/engine`.
+namespace leech.engine
+
+priv fn bench_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = b"leech-bench-key0"
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+priv fn bench_post(id: u64) -> leech.model.Post {
+    leech.model.Post {
+        id: "${id}",
+        author_id: "a1",
+        author_handle: "alice",
+        author_name: "Alice",
+        text: "a post of ordinary length, long enough to live on the heap",
+        created_at: "",
+        created_at_epoch: 0,
+        lang: .None,
+        conversation_id: "${id}",
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: .Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "pool",
+        fetched_at_ns: 0,
+    }
+}
+
+/// One hundred posts, newest first, in self-threads of five.
+priv fn bench_feed() -> Vec<leech.model.Post> {
+    let base: u64 = 1_900_000_000_000_000_000
+    let posts: Vec<leech.model.Post> = Vec.with_capacity(100)
+    for i in 0..100 {
+        let p = bench_post(base + 100 - i)
+        if i % 5 != 4 {
+            p.in_reply_to_id = .Some("${base + 99 - i}")
+            p.in_reply_to_user_id = .Some("a1")
+        }
+        posts.push(p)
+    }
+    posts
+}
+
+/// Deduplicates 200 posts holding 100 distinct ids. Includes the cost of cloning the input.
+pub fn bench_dedup_feed_200(mut b: std.perf.Bencher) -> u64 {
+    let posts = bench_feed()
+    posts.append_cloned(bench_feed())
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(dedup_feed(posts.clone(), bench_key()).len())
+    }
+    acc
+}
+
+/// Stitches 20 self-threads out of a 100-post feed.
+pub fn bench_stitch_self_threads_100(mut b: std.perf.Bencher) -> u64 {
+    let posts = bench_feed()
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(stitch_self_threads(posts, bench_key()).len())
+    }
+    acc
+}
+
+/// Packs 100 watched handles into search queries.
+pub fn bench_pack_multiplex_100(mut b: std.perf.Bencher) -> u64 {
+    let handles: Vec<str> = []
+    for i in 0..100 { handles.push("watched_${i}") }
+    let since: Option<str> = .Some("1900000000000000000")
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(pack_search_multiplex_queries(handles, since, bench_key()).len())
+    }
+    acc
+}

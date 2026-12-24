@@ -1,0 +1,251 @@
+/// Turns untrusted tool arguments into a typed [[Action]]. Nothing here performs effects.
+namespace leech.mcp
+
+pub const DEFAULT_LIMIT: u64 = 20
+pub const MAX_LIMIT: u64 = 500
+
+/// Most targets one call may name.
+pub const MAX_TARGETS: u64 = 100
+
+/// One validated tool call.
+@derive(Eq, Show)
+pub enum Action {
+    GetPost { ids: Vec<str> },
+    GetPosts { targets: Vec<str>, limit: u64, cursor: Option<str> },
+    GetUser { targets: Vec<str> },
+    Search { query: str, limit: u64, cursor: Option<str> },
+    QueryCache { query: str, limit: u64 },
+    Status,
+}
+
+/// Why a tool call cannot run.
+@derive(Eq, Show)
+pub enum PlanError {
+    /// No tool has this name.
+    UnknownTool { name: str },
+    /// The arguments are missing or malformed. `message` is written for the calling model.
+    BadArguments { message: str },
+}
+
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The digits at the start of `s[from..]`.
+priv fn digits_at(s: str, from: u64) -> str {
+    let out: str = ""
+    let i: u64 = from
+    while i < s.len() && is_ascii_digit(s.byte(i)) {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// The numeric ID that follows `marker` in `s`.
+priv fn id_after(s: str, marker: str) -> Option<str> {
+    let at: u64 = s.find(marker) ?? s.len()
+    if at >= s.len() { return .None }
+    let id: str = digits_at(s, at + marker.len())
+    if leech.engine.is_numeric_id(id) { .Some(id) } else { .None }
+}
+
+/// Reads a post ID or a post URL.
+pub fn normalize_post_id(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if leech.engine.is_numeric_id(s) { return .Some(s) }
+    if id_after(s, "/status/") is .Some(id) { return .Some(id.clone()) }
+    // `/i/article/<id>` holds an article ID, not a post ID.
+    if s.contains("/i/article/") { return .None }
+    if id_after(s, "/article/") is .Some(id) { return .Some(id.clone()) }
+    .None
+}
+
+/// The first path segment of an x.com or twitter.com URL.
+priv fn x_url_segment(s: str) -> Option<str> {
+    let hosts: [str; 2] = ["x.com/", "twitter.com/"]
+    for h in 0..hosts.len() {
+        let at: u64 = s.find(hosts[h]) ?? s.len()
+        if at >= s.len() { continue }
+        // The host must start the URL or follow a scheme or subdomain.
+        if at > 0 && s.byte(at - 1) != '/' && s.byte(at - 1) != '.' { continue }
+        let out: str = ""
+        let i: u64 = at + hosts[h].len()
+        while i < s.len() && s.byte(i) != '/' && s.byte(i) != '?' && s.byte(i) != '#' && s.byte(i) < 128 {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+        return if out.is_empty() { .None } else { .Some(out) }
+    }
+    .None
+}
+
+/// Reads a feed target: `@handle`, `user:<id>`, `list:<id>`, `home`, `bookmarks`, or the matching x.com URL.
+/// Returns the canonical spelling, `@handle` in lowercase.
+pub fn normalize_feed_target(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if s == "home" || s == "bookmarks" { return .Some(s) }
+    if s.starts_with("user:") {
+        let id: str = digits_at(s, 5)
+        return if leech.engine.is_numeric_id(id) && id.len() + 5 == s.len() { .Some(s) } else { .None }
+    }
+    if s.starts_with("list:") {
+        let id: str = digits_at(s, 5)
+        return if leech.engine.is_numeric_id(id) && id.len() + 5 == s.len() { .Some(s) } else { .None }
+    }
+    if id_after(s, "/i/lists/") is .Some(id) { return .Some("list:$id") }
+    if s.contains("/status/") { return .None }
+    let handle: str = x_url_segment(s) ?? s.clone()
+    if handle == "home" { return .Some("home") }
+    if handle == "i" { return if s.contains("/i/bookmarks") { .Some("bookmarks") } else { .None } }
+    match leech.engine.normalize_handle(handle) {
+        .Some(h) => .Some("@$h"),
+        .None => .None,
+    }
+}
+
+/// Reads a profile target: `@handle`, a numeric user ID, or a profile URL.
+pub fn normalize_user_target(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if leech.engine.is_numeric_id(s) { return .Some(s) }
+    let handle: str = x_url_segment(s) ?? s.clone()
+    match leech.engine.normalize_handle(handle) {
+        .Some(h) => .Some("@$h"),
+        .None => .None,
+    }
+}
+
+/// The text of a JSON string or number. Models often send IDs as numbers.
+priv fn scalar_text(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    if v.as_u64() is .Some(n) { return .Some("$n") }
+    .None
+}
+
+/// Reads `target` as one string, one number, or an array of them.
+priv fn read_targets(arguments: std.json.Value) -> Vec<str> fails { PlanError } {
+    let out: Vec<str> = []
+    if arguments.get_view("target") is .Some(target) {
+        if target.is_array() {
+            if target.len() > MAX_TARGETS {
+                fail PlanError.BadArguments { message: "target holds more than ${MAX_TARGETS} entries" }
+            }
+            for i in 0..target.len() {
+                if target.at_view(i) is .Some(item) {
+                    if scalar_text(item) is .Some(text) {
+                        out.push(text.clone())
+                    } else {
+                        fail PlanError.BadArguments { message: "every target must be a string" }
+                    }
+                }
+            }
+        } else if scalar_text(target) is .Some(text) {
+            out.push(text.clone())
+        }
+    }
+    if out.is_empty() {
+        fail PlanError.BadArguments { message: "target is required: a string or a non-empty array of strings" }
+    }
+    out
+}
+
+priv fn read_limit(arguments: std.json.Value) -> u64 fails { PlanError } {
+    if arguments.get_view("limit") is .Some(v) {
+        if v.is_null() { return DEFAULT_LIMIT }
+        if scalar_text(v) is .Some(text) {
+            let n: u64 = std.text.parse_u64(text) ?? 0
+            if n > 0 { return std.num.min<u64>(n, MAX_LIMIT) }
+        }
+        fail PlanError.BadArguments { message: "limit must be a positive integer" }
+    }
+    DEFAULT_LIMIT
+}
+
+priv fn read_cursor(arguments: std.json.Value) -> Option<str> fails { PlanError } {
+    if arguments.get_view("cursor") is .Some(v) {
+        if v.is_null() { return .None }
+        if v.as_str() is .Some(s) {
+            return if s.is_empty() { .None } else { .Some(s.clone()) }
+        }
+        fail PlanError.BadArguments { message: "cursor must be a string" }
+    }
+    .None
+}
+
+priv fn read_query(arguments: std.json.Value) -> str fails { PlanError } {
+    if arguments.get_view("query") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let query: str = s.trim()
+            if !query.is_empty() { return query }
+        }
+    }
+    fail PlanError.BadArguments { message: "query is required: a non-empty string" }
+}
+
+/// Which spelling rules a target list follows.
+priv enum TargetKind { Post, Feed, User }
+
+/// Canonicalises `raw`, dropping repeats and naming the first entry that makes no sense.
+priv fn normalize_all(raw: [str], kind: TargetKind) -> Vec<str> fails { PlanError } {
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let one: Option<str> = match kind {
+            .Post => normalize_post_id(raw[i]),
+            .Feed => normalize_feed_target(raw[i]),
+            .User => normalize_user_target(raw[i]),
+        }
+        if one is .Some(t) {
+            if !out.contains(t) { out.push(t.clone()) }
+        } else {
+            let want: str = match kind {
+                .Post => "a post ID or post URL",
+                .Feed => "@handle, list:<id>, home or bookmarks",
+                .User => "@handle or a user ID",
+            }
+            fail PlanError.BadArguments { message: "cannot read target \"${raw[i]}\": expected $want" }
+        }
+    }
+    out
+}
+
+/// Canonical post IDs for `raw`.
+pub fn plan_post_ids(raw: [str]) -> Vec<str> fails { PlanError } { normalize_all(raw, .Post)? }
+
+/// Canonical feed targets for `raw`.
+pub fn plan_feed_targets(raw: [str]) -> Vec<str> fails { PlanError } { normalize_all(raw, .Feed)? }
+
+/// Canonical profile targets for `raw`.
+pub fn plan_user_targets(raw: [str]) -> Vec<str> fails { PlanError } { normalize_all(raw, .User)? }
+
+/// Validates one `tools/call`.
+pub fn plan_tool_call(name: str, arguments: std.json.Value) -> Action fails { PlanError } {
+    if name == "get_post" {
+        let raw: Vec<str> = read_targets(arguments)?
+        return Action.GetPost { ids: plan_post_ids(raw)? }
+    }
+    if name == "get_posts" {
+        let raw: Vec<str> = read_targets(arguments)?
+        let targets: Vec<str> = plan_feed_targets(raw)?
+        let limit: u64 = read_limit(arguments)?
+        let cursor: Option<str> = read_cursor(arguments)?
+        if cursor is .Some(_) && targets.len() > 1 {
+            fail PlanError.BadArguments { message: "cursor continues one target, so pass a single target with it" }
+        }
+        return Action.GetPosts { targets, limit, cursor }
+    }
+    if name == "get_user" {
+        let raw: Vec<str> = read_targets(arguments)?
+        return Action.GetUser { targets: plan_user_targets(raw)? }
+    }
+    if name == "search" {
+        let query: str = read_query(arguments)?
+        let limit: u64 = read_limit(arguments)?
+        let cursor: Option<str> = read_cursor(arguments)?
+        return Action.Search { query, limit, cursor }
+    }
+    if name == "query_cache" {
+        let query: str = read_query(arguments)?
+        let limit: u64 = read_limit(arguments)?
+        return Action.QueryCache { query, limit }
+    }
+    if name == "status" { return .Status }
+    fail PlanError.UnknownTool { name: name.clone() }
+}

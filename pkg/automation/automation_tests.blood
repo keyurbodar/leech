@@ -1,0 +1,213 @@
+namespace leech.automation
+
+/// Friday 2023-11-17 00:00:00 UTC.
+priv const MIDNIGHT_NS: i64 = 1_700_179_200_000_000_000
+priv const MINUTE_NS: i64 = 60_000_000_000
+
+priv fn test_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = b"leech-test-key-0"
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+priv fn config(name: str, cron: str, strategy: str) -> leech.config_store.ScheduleConfig {
+    leech.config_store.ScheduleConfig {
+        name: name.clone(),
+        cron: cron.clone(),
+        strategy: strategy.clone(),
+        targets: ["@alice"],
+        script: .None,
+        emit_mcp_event: true,
+    }
+}
+
+priv fn post(id: str, text: str) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "42",
+        author_handle: "alice",
+        author_name: "Alice",
+        text: text.clone(),
+        created_at: "",
+        created_at_epoch: 0,
+        lang: .None,
+        conversation_id: id.clone(),
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: .Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "web",
+        fetched_at_ns: 0,
+    }
+}
+
+// ---- schedules ----
+
+test "cron expressions give the next run" {
+    let s = Scheduler.new([config("slow", "0 6 * * *", "sync_user"), config("fast", "*/5 * * * *", "sync_user")], MIDNIGHT_NS)?
+    assert s.next_due_ns() == .Some(MIDNIGHT_NS + 5 * MINUTE_NS)
+    let views = s.views()
+    assert views.len() == 2 && views[0].next_run_ns == .Some(MIDNIGHT_NS + 360 * MINUTE_NS)
+    assert views[0].last_run_ns is .None && views[0].last_error is .None
+}
+
+test "an empty scheduler is never due" {
+    assert Scheduler.new([], MIDNIGHT_NS)?.next_due_ns() is .None
+}
+
+test "bad schedules are refused by name" {
+    let bad_cron = try Scheduler.new([config("x", "61 * * * *", "sync_user")], MIDNIGHT_NS)
+    assert bad_cron is .Err(.BadCron { .. })
+    let bad_strategy = try Scheduler.new([config("x", "* * * * *", "sync_everything")], MIDNIGHT_NS)
+    assert bad_strategy is .Err(.BadSchedule { .. })
+    let no_script = try Scheduler.new([config("x", "* * * * *", "lua_script")], MIDNIGHT_NS)
+    assert no_script is .Err(.BadSchedule { .. })
+    let twice = try Scheduler.new([config("x", "* * * * *", "sync_user"), config("x", "* * * * *", "sync_user")], MIDNIGHT_NS)
+    assert twice is .Err(.BadSchedule { .. })
+}
+
+test "only posts past the watermark are new" {
+    let feed = leech.model.FeedResult {
+        item_ids: ["12", "9", "10"],
+        posts: [post("12", "c"), post("9", "a"), post("10", "b")],
+        users: [],
+        threads: [],
+        meta: leech.model.FeedMeta {
+            target: "@alice",
+            next_cursor: .None,
+            prev_cursor: .None,
+            newest_id: .None,
+            oldest_id: .None,
+            api_calls_used: 0,
+            cache_hits: 0,
+            source_tiers: [],
+            partial: false,
+            warning: .None,
+        },
+    }
+    // Ids compare as numbers: 9 is older than 10.
+    let fresh = posts_after(feed, .Some("10"))
+    assert fresh.len() == 1 && fresh[0].id == "12"
+    assert posts_after(feed, .Some("9")).len() == 2
+    assert posts_after(feed, .None).is_empty()
+}
+
+test "a due script runs once, reports its event and moves the clock" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks.Deterministic,
+        leech.transport.StubTransport([]),
+    } {
+        std.sys.Fs.make_dir_all("/scripts")?
+        std.sys.write_text("/scripts/ping.lua", "leech.emit_event('ping', 'hello') leech.log('ran')")?
+        let e = leech.engine.Engine.new(leech.config_store.default_config(), [], leech.store.open_memory()?, .None)?
+        defer leech.engine.Engine.close(move e)
+        let cfg = config("pinger", "*/5 * * * *", "lua_script")
+        cfg.script = Option.Some("/scripts/ping.lua")
+        let s = Scheduler.new([cfg], MIDNIGHT_NS)?
+        assert s.run_due(mut e, MIDNIGHT_NS).is_empty()
+        // Three runs were missed; they collapse into one.
+        let now: i64 = MIDNIGHT_NS + 16 * MINUTE_NS
+        let events = s.run_due(mut e, now)
+        assert events.len() == 1 && events[0].topic == "ping" && events[0].summary == "hello"
+        assert s.next_due_ns() == .Some(MIDNIGHT_NS + 20 * MINUTE_NS)
+        assert s.take_logs() == ["pinger: ran"] && s.take_logs().is_empty()
+        assert (try s.run_by_name(mut e, "nope")) is .Err(.UnknownSchedule { .. })
+    }
+}
+
+test "a failing schedule records its error" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks.Deterministic,
+        leech.transport.StubTransport([]),
+    } {
+        let e = leech.engine.Engine.new(leech.config_store.default_config(), [], leech.store.open_memory()?, .None)?
+        defer leech.engine.Engine.close(move e)
+        let cfg = config("gone", "* * * * *", "lua_script")
+        cfg.script = Option.Some("/missing.lua")
+        let s = Scheduler.new([cfg], MIDNIGHT_NS)?
+        assert s.run_due(mut e, MIDNIGHT_NS + MINUTE_NS).is_empty()
+        assert s.views()[0].last_error.is_some()
+    }
+}
+
+// ---- Lua ----
+
+priv fn run_once(source: str, posts: [leech.model.Post]) -> LuaOutcome fails { AutomationError } {
+    match LuaRunner.new(test_key()).step(source, posts, 7)? {
+        .Done { outcome } => outcome,
+        .NeedsSearch { .. } => fail AutomationError.Script { message: "unexpected search" },
+    }
+}
+
+test "a script turns posts into events" {
+    let source: str = """
+        function on_posts(posts)
+            for _, p in ipairs(posts) do
+                if string.find(p.text, 'launch') then
+                    leech.emit_event('launches', { id = p.id, summary = p.author .. ' launched' })
+                end
+            end
+            leech.log('saw ' .. #posts)
+        end
+        """
+    let out = run_once(source, [post("1", "lunch"), post("2", "launch day")])?
+    assert out.events.len() == 1 && out.logs == ["saw 2"]
+    let ev: view AutomationEvent = out.events[0]
+    assert ev.topic == "launches" && ev.resource_uri == "leech://watch/launches"
+    assert ev.summary == "alice launched" && ev.post_ids == ["2"] && ev.timestamp_ns == 7
+}
+
+test "a script waits for its cache search and emits once" {
+    let source: str = """
+        function on_posts(posts)
+            leech.emit_event('before', 'x')
+            local hits = leech.cache_search('rust', 5)
+            leech.emit_event('after', 'found ' .. #hits)
+        end
+        """
+    let r = LuaRunner.new(test_key())
+    match r.step(source, [], 0)? {
+        .NeedsSearch { search } => {
+            assert search.query == "rust" && search.limit == 5
+            r.answer(search.clone(), [post("9", "rust")])
+        }
+        .Done { .. } => { assert false }
+    }
+    match r.step(source, [], 0)? {
+        .Done { outcome } => {
+            assert outcome.events.len() == 2 && outcome.events[1].summary == "found 1"
+        }
+        .NeedsSearch { .. } => { assert false }
+    }
+}
+
+test "the sandbox has no files, processes or raw host functions" {
+    let source: str = """
+        assert(io == nil and require == nil)
+        assert(os == nil or os.execute == nil)
+        assert(__leech_emit_event == nil)
+        """
+    assert run_once(source, [])?.events.is_empty()
+}
+
+test "a runaway script is stopped" {
+    assert (try run_once("while true do end", [])) is .Err(.Script { .. })
+    assert (try run_once("this is not lua", [])) is .Err(.Script { .. })
+}

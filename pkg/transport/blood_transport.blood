@@ -1,0 +1,158 @@
+/// The live `Transport`: `http.Client` with response decompression and latency measurement.
+///
+/// `main` chooses the socket layer. For pooled keep-alive connections:
+///
+///     provide {
+///         std.sys.Host,
+///         std.tasks.PoolTasks,
+///         http.DnsLookup,
+///         http.Client.Reactor(leech.transport.reactor_config()),
+///         leech.transport.BloodTransport,
+///     } { .. }
+///
+/// Keep that `provide` open for the life of the process: it owns the connection pool.
+namespace leech.transport
+
+/// Concurrent connections allowed per host.
+pub const MAX_CONNS_PER_HOST: u64 = 64
+/// Idle keep-alive connections kept per host.
+pub const MAX_IDLE_PER_HOST: u64 = 32
+/// Ceiling on one response body, both on the wire and after decompression (32 MiB).
+pub const MAX_BODY_BYTES: u64 = 33_554_432
+
+priv const ACCEPT_ENCODING: str = "gzip, deflate, br, zstd"
+priv const DEFAULT_CONNECT_MS: u64 = 10_000
+
+/// The reactor settings Leech runs with. `https://` and public addresses only, as in the default.
+pub fn reactor_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_max_conns_per_host(MAX_CONNS_PER_HOST)
+        .with_max_idle_per_host(MAX_IDLE_PER_HOST)
+        .with_max_idle_total(MAX_IDLE_PER_HOST * 4)
+        .with_idle_pool_timeout_ms(90_000)
+}
+
+priv fn method_from_name(name: str) -> Option<http.Method> {
+    if name == "GET" { return .Some(http.Method.Get) }
+    if name == "POST" { return .Some(http.Method.Post) }
+    if name == "PUT" { return .Some(http.Method.Put) }
+    if name == "PATCH" { return .Some(http.Method.Patch) }
+    if name == "DELETE" { return .Some(http.Method.Delete) }
+    if name == "HEAD" { return .Some(http.Method.Head) }
+    .None
+}
+
+priv fn client_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    if timeout_ms == 0 {
+        return http.ClientTimeout.default()
+    }
+    http.ClientTimeout {
+        connect_ms: std.num.min<u64>(timeout_ms, DEFAULT_CONNECT_MS),
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+}
+
+priv fn with_headers(move wire: http.ClientRequest, headers: [Header]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let out: http.ClientRequest = move wire
+    for h in headers {
+        out = out.with_added_header(h.name, h.value)?
+    }
+    // Naming the encodings here also turns off any `http.Client.Decompress` layer below, so a body
+    // is decoded exactly once.
+    if !out.headers.contains("Accept-Encoding") {
+        out = out.with_header("Accept-Encoding", ACCEPT_ENCODING)?
+    }
+    out
+}
+
+priv fn client_request(req: HttpRequest) -> http.ClientRequest fails { TransportError } {
+    let .Some(method) = method_from_name(req.method) else {
+        fail TransportError.Network { message: "unsupported HTTP method ${req.method}" }
+    }
+    let wire: http.ClientRequest = http.ClientRequest.new(method, req.url)
+        .with_timeout(client_timeout(req.timeout_ms))
+        .with_max_response_bytes(MAX_BODY_BYTES)
+    if req.body is .Some(body) {
+        wire = wire.with_json_body(body)
+    }
+    try {
+        with_headers(move wire, req.headers)?
+    } catch {
+        err => fail TransportError.Network { message: "invalid request header: $err" },
+    }
+}
+
+priv fn transport_error(url: str, err: http.ClientError) -> TransportError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => TransportError.Timeout { url: url.clone() },
+            http.RequestError.InvalidUrl { .. } | http.RequestError.Insecure => TransportError.InvalidUrl { url: url.clone() },
+            _ => TransportError.Network { message: err.describe() },
+        },
+        http.ClientError.Response { .. } => TransportError.Network { message: err.describe() },
+    }
+}
+
+/// Decodes `raw` as its `Content-Encoding` says: `br` through `pkg/brotli`, and `gzip`, `zstd` and
+/// `deflate` through `pkg/http`. Output is capped at [[MAX_BODY_BYTES]].
+priv fn decode_body(encoding: str, move raw: Vec<u8>) -> Vec<u8> fails { TransportError } {
+    let coding: str = std.text.ascii_lower_str(encoding.trim())
+    if raw.len() == 0 || coding.len() == 0 || coding == "identity" {
+        return raw
+    }
+    if coding == "br" {
+        return try {
+            brotli.decompress(raw, MAX_BODY_BYTES)?
+        } catch {
+            err => fail TransportError.Decompress { message: "br: $err" },
+        }
+    }
+    try {
+        http.decode_content(coding, raw, MAX_BODY_BYTES)?
+    } catch {
+        err => fail TransportError.Decompress { message: "$coding: $err" },
+    }
+}
+
+/// Copies the wire headers, leaving out the two that describe the encoded body once it is decoded.
+priv fn response_headers(wire: http.ClientHeaders, decoded: bool) -> Vec<Header> {
+    let entries: [http.ClientHeader] = wire.entries()
+    let out: Vec<Header> = Vec.with_capacity<Header>(entries.len())
+    for e in entries {
+        if decoded && (std.text.eq_ignore_ascii_case(e.name, "Content-Encoding") || std.text.eq_ignore_ascii_case(e.name, "Content-Length")) {
+            continue
+        }
+        out.push(Header { name: e.name.clone(), value: std.text.from_utf8_lossy(e.value) })
+    }
+    out
+}
+
+priv fn send_live(req: HttpRequest) -> HttpResponse needs { http.Client, std.sys.Clock } fails { TransportError } {
+    let wire: http.ClientRequest = client_request(req)?
+    let started: u64 = std.sys.Clock.now()
+    let resp: http.ClientResponse = try {
+        http.Client.execute(wire)?
+    } catch {
+        err => fail transport_error(req.url, err),
+    }
+    let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(started)
+    let http.ClientResponse { status, headers, body, method: _, url: _ } = move resp
+    let encoding: str = headers.get("Content-Encoding") ?? ""
+    let plain: Vec<u8> = decode_body(encoding, move body)?
+    HttpResponse {
+        status,
+        headers: response_headers(headers, encoding.len() > 0),
+        body: std.text.from_utf8_lossy(plain),
+        latency_ms: elapsed_ns / 1_000_000,
+    }
+}
+
+/// `Transport` over whichever `http.Client` is provided. `latency_ms` covers the exchange up to the
+/// last body byte and leaves out decompression. Redirects are returned, not followed.
+pub layer BloodTransport: Transport needs { http.Client, std.sys.Clock } {
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        send_live(req)?
+    }
+}

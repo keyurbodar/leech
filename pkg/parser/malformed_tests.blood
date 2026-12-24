@@ -1,0 +1,87 @@
+/// Malformed input answers `.Err` and never traps.
+namespace leech.parser
+
+/// A page that reaches every parser: a pin, an article, a quote, a poll and a cursor.
+priv fn rich_page() -> str {
+    let quote: str = ",\"quoted_status_result\":{\"result\":"
+    quote.push(json_tweet("2", "é😀 &lt; https://t.co/zz", "", r#","card":{"legacy":{"binding_values":[{"key":"choice1_label","value":{"string_value":"A"}}]}}"#))
+    quote.push("}")
+    quote.push(json_article(ENTITY_ARRAY))
+    let entries: str = json_entry("1", json_tweet("1", "x", "", quote))
+    entries.push(r#",{"entryId":"cursor-bottom","content":{"cursorType":"Bottom","value":"B"}}"#)
+    json_timeline(json_add_entries(entries))
+}
+
+/// Runs every entry point; reaching the end is the point.
+priv fn parse_all(body: str) -> u64 {
+    let ok: u64 = 0
+    if (try parse_timeline(body, "t", 0)).is_ok() { ok += 1 }
+    if (try parse_tweet_result(body, "t", 0)).is_ok() { ok += 1 }
+    if (try parse_tweet_batch(body, "t", 0)).is_ok() { ok += 1 }
+    if (try parse_user_result(body, 0)).is_ok() { ok += 1 }
+    if (try parse_users_batch(body, 0)).is_ok() { ok += 1 }
+    if (try parse_fxtwitter_status(body, 0)).is_ok() { ok += 1 }
+    if (try parse_fxtwitter_thread(body, 0)).is_ok() { ok += 1 }
+    if (try parse_fxtwitter_user(body, 0)).is_ok() { ok += 1 }
+    if (try parse_fxtwitter_statuses(body, 0)).is_ok() { ok += 1 }
+    ok
+}
+
+test "the rich page itself parses" {
+    let page: ParsedTimeline = parse_timeline(rich_page(), "t", 0)?
+    assert page.item_ids == ["1"] && page.posts.len() == 2
+}
+
+test "arbitrary text is an error for every parser" {
+    verify.property(seed: 7, trials: 300, name: "arbitrary text") { mut t =>
+        // No JSON value starts with `x`.
+        let body: str = "x"
+        body.push(t.utf8(64))
+        parse_all(body) == 0
+    }
+}
+
+test "every truncation of a page is an error" {
+    let page: str = rich_page()
+    verify.property(seed: 11, trials: 300, name: "truncated page") { mut t =>
+        let cut: u64 = page.floor_char_boundary(t.uint_span(0, page.len() - 1))
+        parse_all(page[0..cut].clone()) == 0
+    }
+}
+
+test "damaged pages never trap" {
+    let page: str = rich_page()
+    let swaps: [str; 10] = ["null", "[]", "{}", "-1", "1e400", "\"\"", "18446744073709551615", "true", "\"é\"", "[[{}]]"]
+    verify.property(seed: 13, trials: 400, name: "damaged page") { mut t =>
+        // Replaces one JSON value start with another value, which often stays valid JSON.
+        let from: u64 = page.floor_char_boundary(t.uint_span(0, page.len() - 1))
+        let to: u64 = page.floor_char_boundary(std.num.min<u64>(from + t.pick(40), page.len()))
+        let body: str = page[0..from].clone()
+        body.push(swaps[t.pick(10)])
+        body.push(page[to..page.len()])
+        parse_all(body) <= 9
+    }
+}
+
+test "well-formed JSON of the wrong shape never traps" {
+    let leaves: [str; 6] = ["null", "[]", "7", "\"x\"", "{\"result\":null}", "[null,{\"result\":[]}]"]
+    let keys: [str; 12] = [
+        "data", "tweetResult", "instructions", "entries", "content", "legacy", "result",
+        "status", "results", "author", "article", "entityMap",
+    ]
+    verify.property(seed: 17, trials: 400, name: "wrong shape") { mut t =>
+        let body: str = leaves[t.pick(6)].clone()
+        for _ in 0..t.pick(8) {
+            let key: str = keys[t.pick(12)].clone()
+            body = if t.bool() { "{\"$key\":$body}" } else { "{\"$key\":[$body]}" }
+        }
+        parse_all(body) <= 9
+    }
+}
+
+test "non-JSON and empty bodies name the problem" {
+    assert (try parse_timeline("", "t", 0)) is .Err(ParseError.InvalidJson { .. })
+    assert (try parse_timeline("<html>", "t", 0)) is .Err(ParseError.InvalidJson { .. })
+    assert (try parse_timeline("{}", "t", 0)) is .Err(ParseError.MissingData { .. })
+    assert (try parse_tweet_result("[]", "t", 0)) is .Err(ParseError.MissingData { .. })
+}

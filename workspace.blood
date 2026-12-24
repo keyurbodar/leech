@@ -1,0 +1,22 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "pkg/model",
+        "pkg/config_store",
+        "pkg/store",
+        "pkg/registry",
+        "pkg/transport",
+        "pkg/txid",
+        "pkg/pool",
+        "pkg/parser",
+        "pkg/engine",
+        "pkg/automation",
+        "pkg/mcp",
+        "pkg/cli",
+        "app/leech",
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

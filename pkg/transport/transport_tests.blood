@@ -1,0 +1,119 @@
+namespace leech.transport
+
+priv fn sample_headers() -> Vec<Header> {
+    [
+        Header { name: "Set-Cookie", value: "a=1" },
+        Header { name: "X-Rate-Limit-Remaining", value: "49" },
+        Header { name: "set-cookie", value: "ct0=2" },
+    ]
+}
+
+priv fn get_request(url: str) -> HttpRequest {
+    HttpRequest { method: "GET", url: url.clone(), headers: [], body: .None, timeout_ms: 1000 }
+}
+
+test "header lookup ignores case and keeps repeated values in order" {
+    let hs: Vec<Header> = sample_headers()
+    assert header_get(hs, "x-rate-limit-remaining") == .Some("49")
+    assert header_get(hs, "SET-COOKIE") == .Some("a=1")
+    assert header_get(hs, "missing").is_none()
+    assert header_get_all(hs, "Set-Cookie") == ["a=1", "ct0=2"]
+    assert header_get_all(hs, "missing").len() == 0
+}
+
+test "a stub answers repeated routes in order, then repeats the last" {
+    let routes: Vec<StubRoute> = [
+        StubRoute.respond("/a", 429, [], "first"),
+        StubRoute.respond("/a", 200, [], "second"),
+        StubRoute.refuse("/down", TransportError.Timeout { url: "/down" }),
+    ]
+    provide { StubTransport(move routes) } {
+        assert Transport.send(get_request("https://x.test/a"))?.status == 429
+        assert Transport.send(get_request("https://x.test/a"))?.body == "second"
+        assert Transport.send(get_request("https://x.test/a"))?.body == "second"
+        let down: Result<HttpResponse, TransportError> = try Transport.send(get_request("https://x.test/down"))
+        assert down == .Err(TransportError.Timeout { url: "/down" })
+        let missing: Result<HttpResponse, TransportError> = try Transport.send(get_request("https://x.test/b"))
+        assert missing.is_err()
+        assert StubTransportCtrl.requests().len() == 5
+    }
+}
+
+test "FxTwitter calls build v2 URLs and identify the client" {
+    let routes: Vec<StubRoute> = [StubRoute.respond("api.test", 200, [], "{}")]
+    provide { StubTransport(move routes) } {
+        let base: str = "https://api.test/"
+        let _ = FxTwitterClient.fetch_status(base, "20")?
+        let _ = FxTwitterClient.fetch_thread(base, "20")?
+        let _ = FxTwitterClient.fetch_profile(base, "@jack")?
+        let _ = FxTwitterClient.fetch_profile_statuses(base, "jack", 20, .None)?
+        let _ = FxTwitterClient.fetch_profile_articles(base, "jack", 500, .Some("a/b="))?
+        let _ = FxTwitterClient.fetch_search(base, "from:jack hi", "latest", 0, .None)?
+        let sent: Vec<HttpRequest> = StubTransportCtrl.requests()
+        assert sent[0].url == "https://api.test/2/status/20"
+        assert sent[1].url == "https://api.test/2/thread/20"
+        assert sent[2].url == "https://api.test/2/profile/jack"
+        assert sent[3].url == "https://api.test/2/profile/jack/statuses?count=20"
+        assert sent[4].url == "https://api.test/2/profile/jack/articles?count=100&cursor=a%2Fb%3D"
+        assert sent[5].url == "https://api.test/2/search?q=from%3Ajack+hi&feed=latest&count=1"
+        for r in sent {
+            assert header_get(r.headers, "user-agent") == .Some("leech/0.1")
+        }
+    }
+}
+
+test "a hostile id stays inside its path segment" {
+    assert fx_url("https://api.test", "/2/status/", "../admin?x=1") == "https://api.test/2/status/..%2Fadmin%3Fx%3D1"
+}
+
+test "BloodTransport sends the request and returns status, headers and body" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), BloodTransport } {
+        http.ClientStubCtrl.on_post("/graphql", 200, "{\"ok\":true}")
+        let resp: HttpResponse = Transport.send(HttpRequest {
+            method: "POST",
+            url: "https://api.x.test/graphql",
+            headers: [Header { name: "x-csrf-token", value: "abc" }],
+            body: .Some("{}"),
+            timeout_ms: 500,
+        })?
+        assert resp.status == 200 && resp.body == "{\"ok\":true}" && resp.latency_ms == 0
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("X-Csrf-Token") == .Some("abc")
+        assert sent[0].headers.get("Accept-Encoding") == .Some("gzip, deflate, br, zstd")
+        assert sent[0].timeout.total_ms == 500
+    }
+}
+
+test "BloodTransport decodes brotli and drops the headers of the encoded body" {
+    // Node's `zlib.brotliCompressSync("leech leech leech leech")`.
+    let packed: Vec<u8> = [
+        0x1b, 0x16, 0x00, 0xf8, 0x8d, 0x54, 0xb5, 0xbf, 0x2c, 0x1b,
+        0x63, 0x2b, 0x10, 0xb4, 0x90, 0x27, 0x0e, 0xf0, 0x14,
+    ]
+    let hs: http.ClientHeaders = http.ClientHeaders.new()
+    hs.append("Content-Encoding", "br")?
+    hs.append("X-Kept", "1")?
+    let route: http.StubRoute = http.StubRoute.ok(.Get, .Any, 200, move hs, move packed)
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_route(move route)), BloodTransport } {
+        let resp: HttpResponse = Transport.send(get_request("https://api.x.test/br"))?
+        assert resp.body == "leech leech leech leech"
+        assert header_get(resp.headers, "content-encoding").is_none()
+        assert header_get(resp.headers, "x-kept") == .Some("1")
+    }
+}
+
+test "BloodTransport reports corrupt bodies, timeouts and bad URLs as different errors" {
+    let hs: http.ClientHeaders = http.ClientHeaders.new()
+    hs.append("Content-Encoding", "gzip")?
+    let bad: http.StubRoute = http.StubRoute.ok(.Get, .Exact { path: "/bad" }, 200, move hs, std.bytes.of_str("not gzip"))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_route(move bad)), BloodTransport } {
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/slow" }, .Timeout { phase: .Header })
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/plain" }, .Insecure)
+        let corrupt: Result<HttpResponse, TransportError> = try Transport.send(get_request("https://x.test/bad"))
+        assert corrupt is .Err(TransportError.Decompress { .. })
+        let slow: Result<HttpResponse, TransportError> = try Transport.send(get_request("https://x.test/slow"))
+        assert slow == .Err(TransportError.Timeout { url: "https://x.test/slow" })
+        let plain: Result<HttpResponse, TransportError> = try Transport.send(get_request("https://x.test/plain"))
+        assert plain is .Err(TransportError.InvalidUrl { .. })
+    }
+}

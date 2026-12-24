@@ -1,0 +1,180 @@
+/// `x-client-transaction-id`, the per-request signature X's web client sends.
+///
+/// The header is derived from three things on a public X page: the `twitter-site-verification` key,
+/// the path data of the loading-animation SVGs, and four byte positions buried in a script asset.
+/// [[bootstrap]] fetches them without any cookie; [[generate]] then signs requests offline.
+///
+///     let g = leech.txid.TxIdGenerator.new()
+///     leech.txid.ensure_ready(mut g, now_sec)?
+///     let id = leech.txid.generate(mut g, "GET", "/i/api/graphql/abc/UserTweets", now_sec)?
+///
+/// The algorithm follows FxEmbed's `transaction.ts`; `txid_tests.blood` pins it to vectors produced
+/// by that reference.
+namespace leech.txid
+
+/// Seconds between the Unix epoch and the epoch the signature counts from.
+priv const TXID_EPOCH_SEC: i64 = 1_682_924_400
+priv const TXID_SALT: str = "obfiowerehiring"
+priv const TXID_TRAILER: u8 = 3
+/// Signing material older than this is fetched again (3 h).
+pub const REFRESH_AFTER_SEC: i64 = 10_800
+/// Wait after a failed bootstrap before trying again.
+pub const RETRY_AFTER_SEC: i64 = 60
+/// The `kv_meta` row holding the exported state.
+pub const STORE_KEY: str = "txid.state.v1"
+
+@derive(Eq, Show)
+pub enum TxIdError {
+    /// Nothing to sign with yet: run [[bootstrap]], [[ensure_ready]] or [[load_cached]].
+    NotBootstrapped,
+    /// The page or a script could not be fetched.
+    Fetch { url: str, message: str },
+    /// X's page no longer has the shape this package reads.
+    Layout { message: str },
+    /// Saved state that cannot be used.
+    BadState { message: str },
+}
+
+/// The material one page load yields.
+@derive(Eq, std.Json)
+pub struct TxIdState {
+    pub created_at: i64
+    pub key: str
+    pub animation_key: str
+    pub asset_url: str
+}
+
+/// Signs requests. Holds the current material in memory; [[save_cached]] keeps it across runs.
+pub struct TxIdGenerator {
+    priv state: Option<TxIdState>,
+    priv key_bytes: Vec<u8>,
+    priv counter: u64,
+    priv retry_at: i64,
+}
+
+/// A generator with no material yet.
+pub fn TxIdGenerator.new() -> TxIdGenerator {
+    TxIdGenerator { state: .None, key_bytes: [], counter: 0, retry_at: 0 }
+}
+
+/// Whether [[generate]] can sign.
+pub fn TxIdGenerator.is_ready(g: TxIdGenerator) -> bool {
+    g.state.is_some()
+}
+
+/// Whether the material is missing or older than [[REFRESH_AFTER_SEC]].
+pub fn TxIdGenerator.is_stale(g: TxIdGenerator, now_sec: i64) -> bool {
+    match g.state {
+        .Some(st) => now_sec - st.created_at >= REFRESH_AFTER_SEC,
+        .None => true,
+    }
+}
+
+/// Drops the material, for when X rejects signatures made with it.
+pub fn TxIdGenerator.invalidate(mut g: TxIdGenerator) {
+    g.state = .None
+    g.key_bytes = []
+    g.retry_at = 0
+}
+
+priv fn decode_key(key: str) -> Vec<u8> fails { TxIdError } {
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(key, .Standard, .Lenient)?
+    } catch {
+        _ => fail TxIdError.Layout { message: "the site verification key is not base64" },
+    }
+    // Byte 5 picks the SVG, so anything shorter cannot be a real key.
+    if bytes.len() < 6 {
+        fail TxIdError.Layout { message: "the site verification key is too short" }
+    }
+    bytes
+}
+
+/// Installs `st`, checking its key first. `g` is unchanged on failure.
+priv fn install(mut g: TxIdGenerator, move st: TxIdState) fails { TxIdError } {
+    let bytes: Vec<u8> = decode_key(st.key)?
+    g.key_bytes = bytes
+    g.state = .Some(st)
+    g.retry_at = 0
+}
+
+/// The current material as JSON, or `.None` when there is none.
+pub fn export_state(g: TxIdGenerator) -> Option<str> {
+    match g.state {
+        .Some(st) => .Some(std.json.encode<TxIdState>(st)),
+        .None => .None,
+    }
+}
+
+/// Restores material written by [[export_state]].
+pub fn import_state(mut g: TxIdGenerator, text: str) fails { TxIdError } {
+    let st: TxIdState = try {
+        std.json.decode<TxIdState>(text)?
+    } catch {
+        _ => fail TxIdError.BadState { message: "saved transaction-id state is not valid JSON" },
+    }
+    if st.animation_key.len() == 0 {
+        fail TxIdError.BadState { message: "saved transaction-id state has no animation key" }
+    }
+    install(mut g, move st)?
+}
+
+/// Loads the material saved in `kv_meta`. `false` when there is none or it cannot be read back;
+/// the next [[ensure_ready]] then fetches it.
+pub fn load_cached(mut g: TxIdGenerator, mut store: leech.store.Store) -> bool needs { std.sys.Fs } fails { leech.store.StoreError } {
+    let .Some(text) = leech.store.get_kv(mut store, STORE_KEY)? else { return false }
+    try {
+        import_state(mut g, text)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Saves the material to `kv_meta`. Does nothing when there is none.
+pub fn save_cached(g: TxIdGenerator, mut store: leech.store.Store) needs { std.sys.Fs } fails { leech.store.StoreError } {
+    if export_state(g) is .Some(text) {
+        leech.store.set_kv(mut store, STORE_KEY, text)?
+    }
+}
+
+/// Signs `method path` at `now_sec` (Unix seconds). A query string on `path` is ignored, as X signs
+/// the path alone.
+pub fn generate(mut g: TxIdGenerator, method: str, path: str, now_sec: i64) -> str fails { TxIdError } {
+    g.counter = g.counter.wrapping_add(1)
+    // The mask only varies the output between calls; it travels in the clear as the first byte.
+    let word: u64 = std.rand.splitmix_word(std.num.max<i64>(now_sec, 0).to_u64(), g.counter)
+    generate_with_mask(g, method, path, now_sec, (word & 255).to_u8())?
+}
+
+/// [[generate]] with the mask byte chosen by the caller, so the output is reproducible.
+pub fn generate_with_mask(g: TxIdGenerator, method: str, path: str, now_sec: i64, mask: u8) -> str fails { TxIdError } {
+    let .Some(st) = g.state else { fail TxIdError.NotBootstrapped }
+    let elapsed: i64 = std.num.max<i64>(now_sec - TXID_EPOCH_SEC, 0)
+    let end: u64 = path.find("?") ?? path.len()
+
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    hasher.update(method)
+    hasher.update("!")
+    hasher.update(path[0..end])
+    hasher.update("!$elapsed")
+    hasher.update(TXID_SALT)
+    hasher.update(st.animation_key)
+    let digest: [u8; 32] = hasher.finish()
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(g.key_bytes.len() + 22)
+    out.push(mask)
+    for b in g.key_bytes {
+        out.push(b ^ mask)
+    }
+    let ticks: u64 = elapsed.to_u64()
+    for i in 0..4 {
+        out.push(((ticks >> (i * 8)) & 255).to_u8() ^ mask)
+    }
+    for i in 0..16 {
+        out.push(digest[i] ^ mask)
+    }
+    out.push(TXID_TRAILER ^ mask)
+    // X's client uses the standard alphabet ("+" and "/") without padding, not base64url.
+    std.enc.base64_str(out, .StandardNoPad)
+}

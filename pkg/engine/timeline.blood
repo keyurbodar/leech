@@ -1,0 +1,444 @@
+/// Paging through feeds: user timelines, lists, home, bookmarks and searches, any number at once.
+///
+/// Each feed is a [[Source]]. Every wave asks for the next page of every unfinished source, and
+/// also for the posts quoted by the previous pages, so hydration costs no extra round trip.
+///
+/// A [[Snapshot]] remembers the order of each feed. A refresh reads pages from the top until it
+/// meets the snapshot, joins the two, and continues from the snapshot's own cursor, so nothing is
+/// fetched twice and no gap opens.
+namespace leech.engine
+
+/// Pages one source may take in one read.
+priv const MAX_PAGES: u32 = 50
+
+/// What a source reads.
+priv enum FeedKind {
+    User { handle: Option<str>, id: Option<str> },
+    List { id: str },
+    Home,
+    Bookmarks,
+    /// `product` is `Latest`, `Top` or `Media`.
+    Search { query: str, product: str },
+}
+
+/// One feed being read.
+priv struct Source {
+    priv kind: FeedKind
+    /// Names the feed in `sync_cursors` and in snapshots.
+    priv label: str
+    priv lane: leech.model.TaskLane
+    /// Whether the snapshot and watermark of this feed are used and saved.
+    priv keeps: bool
+    /// Item count to reach. Items before `start` were shown by an earlier read.
+    priv start: u64
+    priv want: u64
+    priv items: Vec<str>
+    priv seen: std.SecureMap<str, ()>
+    priv key: std.crypto.SipKey
+    /// Items `0..loaded` come from the snapshot rather than from this read's pages.
+    priv loaded: u64
+    priv cursor: Option<PageCursor>
+    /// The snapshot still to be joined.
+    priv older: Option<Snapshot>
+    /// When the top of `items` was fetched.
+    priv top_at_ns: i64
+    priv top_cursor: Option<str>
+    priv pinned: Option<str>
+    priv pages: u32
+    priv done: bool
+    priv problem: Option<str>
+}
+
+priv fn feed_label(kind: FeedKind) -> str {
+    match kind {
+        .User { handle, id } => match handle {
+            .Some(h) => "user:$h",
+            .None => {
+                let user_id: str = id.clone() ?? ""
+                "user_id:$user_id"
+            }
+        },
+        .List { id } => "list:$id",
+        .Home => "home",
+        .Bookmarks => "bookmarks",
+        .Search { query, product } => "search:$product:$query",
+    }
+}
+
+/// A source positioned by `opts`: from the top, after an earlier result, or straight from a
+/// snapshot that is still fresh.
+priv fn open_source(
+    mut e: Engine,
+    kind: FeedKind,
+    label: str,
+    opts: EngineOptions,
+    limit: u64,
+    lane: leech.model.TaskLane,
+    keeps: bool,
+    now: i64,
+) -> Source needs { std.sys.Fs } fails { EngineError } {
+    let src: Source = Source {
+        label: label.clone(),
+        kind: kind.clone(),
+        lane,
+        keeps,
+        start: 0,
+        want: limit,
+        items: [],
+        seen: std.SecureMap.with_key(e.key),
+        key: e.key,
+        loaded: 0,
+        cursor: .None,
+        older: .None,
+        top_at_ns: now,
+        top_cursor: .None,
+        pinned: .None,
+        pages: 0,
+        done: limit == 0,
+        problem: .None,
+    }
+    if opts.cursor is .Some(text) {
+        let c: PageCursor = page_cursor_decode(text)?
+        if c.tier != CACHE_TIER {
+            // A raw page cursor says nothing about what came before it, so no snapshot applies.
+            src.cursor = Option.Some(c)
+            src.keeps = false
+            return src
+        }
+        let .Some(snap) = load_snapshot(mut e, src.label)? else { fail EngineError.BadCursor { cursor: text.clone() } }
+        let .Some(at) = snap.item_ids.find_index({ id => id == c.value }) else {
+            fail EngineError.BadCursor { cursor: text.clone() }
+        }
+        resume_from(mut src, move snap)
+        src.start = at + 1
+        src.want = std.u64.saturating_add(src.start, limit)
+        check_done(mut src)
+        return src
+    }
+    if !keeps || opts.fresh { return src }
+    let .Some(snap) = load_snapshot(mut e, src.label)? else { return src }
+    let ttl_ns: i64 = std.i64.saturating_mul(e.cfg.cache.timeline_ttl_sec.to_i64(), NS_PER_SEC)
+    if std.i64.saturating_sub(now, snap.at_ns) <= ttl_ns {
+        resume_from(mut src, move snap)
+        check_done(mut src)
+    } else {
+        src.older = Option.Some(snap)
+    }
+    src
+}
+
+/// Starts `src` with everything `snap` holds.
+priv fn resume_from(mut src: Source, move snap: Snapshot) {
+    src.top_at_ns = snap.at_ns
+    src.cursor = saved_cursor(snap.next_cursor)
+    for id in snap.item_ids { push_item(mut src, id) }
+    src.loaded = src.items.len()
+}
+
+priv fn push_item(mut src: Source, id: str) {
+    if src.seen.contains(id) { return }
+    src.seen.insert(id.clone(), ())
+    src.items.push(id.clone())
+}
+
+priv fn check_done(mut src: Source) {
+    let at_end: bool = src.cursor is .None && (src.pages > 0 || src.loaded > 0)
+    if src.items.len() >= src.want || at_end || src.pages >= MAX_PAGES { src.done = true }
+}
+
+/// The request for the next page of `src`.
+priv fn page_call(e: Engine, src: Source) -> Call {
+    let count: u64 = page_size(src.want.saturating_sub(src.items.len()))
+    let few: u32 = count.to_u32()
+    let cursor: Option<PageCursor> = src.cursor.clone()
+    let cookie: Vec<XOp> = []
+    let fx: Option<FxCall> = .None
+    let account: Option<str> = .None
+    match src.kind {
+        .User { handle, id } => {
+            if id is .Some(user_id) { cookie = user_timeline_ops(user_id, count, cursor) }
+            if handle is .Some(h) {
+                fx = Option.Some(FxCall.Statuses { handle: h.clone(), count: few, cursor: cursor_value(cursor) })
+            }
+        }
+        .List { id } => { cookie = [list_timeline_op(id, count, cursor)] }
+        .Home => {
+            cookie = [personal_timeline_op("HomeLatestTimeline", count, cursor)]
+            account = e.personal_account.clone()
+        }
+        .Bookmarks => {
+            cookie = [personal_timeline_op("Bookmarks", count, cursor)]
+            account = e.personal_account.clone()
+        }
+        .Search { query, product } => {
+            cookie = [search_op(query, product, count, cursor)]
+            fx = Option.Some(FxCall.Search {
+                query: query.clone(),
+                feed: std.text.ascii_lower_str(product),
+                count: few,
+                cursor: cursor_value(cursor),
+            })
+        }
+    }
+    Call {
+        steps: keep_cursor_tier(plan_steps(e.cfg.fallback, .None, cookie, fx), cursor),
+        lane: src.lane,
+        account,
+    }
+}
+
+/// Adds one page to `src`, joining its snapshot when the page reaches it.
+priv fn take_page(mut src: Source, mut g: Gather, reply: Result<Reply, str>, now: i64) {
+    src.pages += 1
+    let parsed: Result<leech.parser.ParsedTimeline, str> = match reply {
+        .Err(why) => Result.Err(why.clone()),
+        .Ok(r) => match (try parse_page(r, now)) {
+            .Ok(page) => Result.Ok(page),
+            .Err(err) => Result.Err("${r.tier}: $err"),
+        },
+    }
+    match move parsed {
+        .Err(why) => {
+            src.problem = Option.Some(why)
+            src.done = true
+            // Out of reach: an old copy beats nothing, and the problem is still reported.
+            if src.items.is_empty() {
+                let taken: Option<Snapshot> = std.mem.replace(mut src.older, .None)
+                if move taken is .Some(snap) { resume_from(mut src, move snap) }
+            }
+        }
+        .Ok(page) => {
+            let tier: str = match reply {
+                .Ok(r) => r.tier.clone(),
+                .Err(_) => "",
+            }
+            let leech.parser.ParsedTimeline { item_ids, posts, users, top_cursor, bottom_cursor, pinned_id, .. } = move page
+            gather_add(mut g, move posts, move users)
+            if src.pages == 1 && src.loaded == 0 { src.top_cursor = top_cursor.clone() }
+            if pinned_id is .Some(p) { src.pinned = Option.Some(p.clone()) }
+            let before: u64 = src.items.len()
+            for id in item_ids { push_item(mut src, id) }
+            src.cursor = .None
+            // X repeats the last cursor forever, so a page with nothing new is the end.
+            if src.items.len() > before {
+                if bottom_cursor is .Some(c) { src.cursor = Option.Some(PageCursor { tier, value: c.clone() }) }
+            }
+            join_older(mut src, item_ids)
+            check_done(mut src)
+        }
+    }
+}
+
+priv fn parse_page(r: Reply, now: i64) -> leech.parser.ParsedTimeline fails { leech.parser.ParseError } {
+    if r.tier == "fxtwitter" { return leech.parser.parse_fxtwitter_statuses(r.body, now)? }
+    leech.parser.parse_timeline(r.body, r.tier, now)?
+}
+
+/// Joins the snapshot once `page` contains one of its posts. A pinned post does not count: it is
+/// on the first page however old it is.
+priv fn join_older(mut src: Source, page: Vec<str>) {
+    let pinned: str = src.pinned.clone() ?? ""
+    let meets: bool = false
+    if src.older is .Some(snap) {
+        let known: std.SecureMap<str, ()> = std.SecureMap.with_key(src.key)
+        for id in snap.item_ids { known.insert(id.clone(), ()) }
+        meets = page.any({ id => id != pinned && known.contains(id) })
+    }
+    if !meets { return }
+    let taken: Option<Snapshot> = std.mem.replace(mut src.older, .None)
+    if move taken is .Some(snap) {
+        src.cursor = saved_cursor(snap.next_cursor)
+        for id in snap.item_ids { push_item(mut src, id) }
+    }
+}
+
+/// Reads every source to its end or its limit. Posts land in `g`; those quoted by early pages are
+/// fetched while later pages load.
+priv fn run_sources(mut e: Engine, mut g: Gather, mut sources: Vec<Source>, hydrate: bool)
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let asked: std.SecureMap<str, ()> = std.SecureMap.with_key(e.key)
+    let scanned: u64 = 0
+    loop {
+        let calls: Vec<Call> = []
+        let owners: Vec<u64> = []
+        for i in 0..sources.len() {
+            if sources[i].done { continue }
+            calls.push(page_call(e, sources[i]))
+            owners.push(i)
+        }
+        if owners.is_empty() { break }
+        if hydrate && scanned < g.posts.len() {
+            let quoted: Vec<str> = []
+            for i in scanned..g.posts.len() { asked.insert(g.posts[i].id.clone(), ()) }
+            for i in scanned..g.posts.len() {
+                let .Some(q) = g.posts[i].quoted_id else { continue }
+                if asked.contains(q) { continue }
+                asked.insert(q.clone(), ())
+                quoted.push(q.clone())
+            }
+            scanned = g.posts.len()
+            for ids in id_batches(take_cached_posts(mut e, mut g, quoted, false)?) {
+                calls.push(batch_call(e, ids, .Read))
+            }
+        }
+        let replies: Vec<Result<Reply, str>> = dispatch(mut e, mut g.tally, calls)?
+        let now: i64 = now_ns()
+        for i in 0..replies.len() {
+            if i < owners.len() {
+                take_page(mut sources[owners[i]], mut g, replies[i], now)
+            } else {
+                // `complete_graph` asks again for anything a failed batch left out.
+                let _ = take_posts(mut g, replies[i], now)
+            }
+        }
+    }
+}
+
+/// Saves the order and watermarks of every source that got at least one page.
+priv fn save_sources(mut e: Engine, sources: Vec<Source>, now: i64) needs { std.sys.Fs } fails { EngineError } {
+    for src in sources {
+        if !src.keeps || src.pages == 0 || src.items.len() == src.loaded { continue }
+        let cursor: Option<str> = match src.cursor {
+            .Some(c) => Option.Some(page_cursor_encode(c)),
+            .None => .None,
+        }
+        save_snapshot(mut e, src.label, Snapshot {
+            at_ns: src.top_at_ns,
+            item_ids: src.items.clone(),
+            next_cursor: cursor.clone(),
+        })?
+        save_watermark(mut e, src.label, unpinned(src.items, src.pinned), src.top_cursor, cursor, now)?
+    }
+}
+
+priv fn unpinned(items: Vec<str>, pinned: Option<str>) -> Vec<str> {
+    let .Some(p) = pinned else { return items.clone() }
+    items.filter({ id => id != p })
+}
+
+priv fn save_watermark(
+    mut e: Engine,
+    label: str,
+    items: Vec<str>,
+    top_cursor: Option<str>,
+    bottom_cursor: Option<str>,
+    now: i64,
+) needs { std.sys.Fs } fails { EngineError } {
+    let row = leech.store.SyncCursor {
+        target: label.clone(),
+        top_cursor: top_cursor.clone(),
+        bottom_cursor: bottom_cursor.clone(),
+        newest_id: extreme_id(items, true),
+        oldest_id: extreme_id(items, false),
+        last_synced_ns: now,
+    }
+    try { leech.store.upsert_sync_cursor(mut e.store, row)? } catch { err => fail store_failure(err) }
+}
+
+/// Reads `sources` into `g` and builds one result. Several sources are merged newest first; a
+/// single one keeps X's order, pinned post first.
+priv fn read_sources(
+    mut e: Engine,
+    move g: Gather,
+    move sources: Vec<Source>,
+    target: str,
+    limit: u64,
+    opts: EngineOptions,
+) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let depth: u8 = quote_depth(e, opts)
+    run_sources(mut e, mut g, mut sources, depth > 0)?
+    let shown: Vec<str> = []
+    let failures: Vec<str> = []
+    for src in sources {
+        let end: u64 = std.num.min<u64>(src.want, src.items.len())
+        for i in src.start..std.num.max<u64>(src.start, end) { shown.push(src.items[i].clone()) }
+        if src.problem is .Some(why) { failures.push("${src.label}: $why") }
+    }
+    if shown.is_empty() && failures.len() == sources.len() && !failures.is_empty() {
+        fail EngineError.Unavailable { what: target.clone(), message: std.text.join(failures, "; ") }
+    }
+    for f in failures { tally_warn(mut g.tally, f) }
+    let next_cursor: Option<str> = .None
+    if sources.len() == 1 {
+        next_cursor = continuation(sources[0], shown)
+    } else {
+        shown = dedup_ids(shown, e.key)
+        shown.sort_by { a, b => compare_ids(b, a) }
+        shown.truncate(limit)
+    }
+    // Snapshot items were not on this read's pages, so their posts still have to be loaded.
+    let held: PostIndex = PostIndex.of_posts(g.posts, e.key)
+    let absent: Vec<str> = shown.filter({ id => !held.contains(id) })
+    if !absent.is_empty() {
+        let _ = take_cached_posts(mut e, mut g, absent, true)?
+    }
+    let threads: Vec<leech.model.ThreadView> = stitch_feed(mut e, mut g, shown, opts)?
+    let roots: Vec<str> = shown.clone()
+    for t in threads { roots.append_cloned(t.post_ids) }
+    complete_graph(mut e, mut g, roots, depth)?
+    // Posts first: a watermark must never be ahead of the posts it covers.
+    save_sources(mut e, sources, now_ns())?
+    finish_feed(e.key, move g, target, shown, threads, next_cursor)
+}
+
+/// The cursor that continues after `shown`.
+priv fn continuation(src: Source, shown: Vec<str>) -> Option<str> {
+    let more: bool = src.items.len() > src.want || src.cursor is .Some(_)
+    if !more || shown.is_empty() { return .None }
+    if src.keeps {
+        let last: str = shown[shown.len() - 1].clone()
+        return Option.Some(page_cursor_encode(PageCursor { tier: CACHE_TIER, value: last }))
+    }
+    match src.cursor {
+        .Some(c) => Option.Some(page_cursor_encode(c)),
+        .None => .None,
+    }
+}
+
+/// Self-threads among `shown`. Stitching is free; in `full` mode threads whose root is missing
+/// also get a conversation request each, up to `max_thread_hydrations`.
+priv fn stitch_feed(mut e: Engine, mut g: Gather, shown: Vec<str>, opts: EngineOptions) -> Vec<leech.model.ThreadView>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let mode: str = match opts.thread_mode {
+        .Some(m) => m.clone(),
+        .None => e.cfg.hydration.thread_mode.clone(),
+    }
+    if mode == "off" { return [] }
+    let threads: Vec<leech.model.ThreadView> = threads_touching(shown, g.posts, e.key)
+    if mode != "full" { return threads }
+    let calls: Vec<Call> = []
+    for id in incomplete_threads(threads, e.cfg.hydration.max_thread_hydrations.to_u64()) {
+        calls.push(conversation_call(e, id, .None))
+    }
+    if calls.is_empty() { return threads }
+    let replies: Vec<Result<Reply, str>> = dispatch(mut e, mut g.tally, calls)?
+    let now: i64 = now_ns()
+    for reply in replies {
+        match reply {
+            .Err(why) => tally_warn(mut g.tally, "a thread could not be completed ($why)"),
+            .Ok(r) => match (try parse_conversation(r, now)) {
+                .Ok(page) => {
+                    let leech.parser.ParsedTimeline { posts, users, .. } = move page
+                    gather_add(mut g, move posts, move users)
+                }
+                .Err(err) => tally_warn(mut g.tally, "a thread could not be completed (${r.tier}: $err)"),
+            },
+        }
+    }
+    threads_touching(shown, g.posts, e.key)
+}
+
+priv fn threads_touching(shown: Vec<str>, posts: Vec<leech.model.Post>, key: std.crypto.SipKey) -> Vec<leech.model.ThreadView> {
+    let wanted: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for id in shown { wanted.insert(id.clone(), ()) }
+    let threads: Vec<leech.model.ThreadView> = stitch_self_threads(dedup_feed(posts.clone(), key), key)
+    threads.retain({ t => t.post_ids.any({ id => wanted.contains(id) }) })
+    threads
+}

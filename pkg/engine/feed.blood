@@ -1,0 +1,181 @@
+/// The public feed calls: timelines, search and multiplexed watching.
+namespace leech.engine
+
+/// Posts one multiplexed query may bring back.
+priv const MULTIPLEX_LIMIT: u64 = 200
+
+/// The feed `raw` names, with its user id still to be looked up.
+priv fn feed_kind(raw: str) -> FeedKind fails { EngineError } {
+    match leech.parser.parse_target(raw) {
+        .UserHandle { handle } => {
+            let .Some(name) = normalize_handle(handle) else { fail EngineError.BadTarget { target: raw.clone() } }
+            FeedKind.User { handle: Option.Some(name), id: .None }
+        }
+        .UserId { id } => FeedKind.User { handle: .None, id: Option.Some(id.clone()) },
+        .ListId { id } => FeedKind.List { id: id.clone() },
+        .Home => FeedKind.Home,
+        .Bookmarks => FeedKind.Bookmarks,
+        .PostId { .. } => fail EngineError.BadTarget { target: raw.clone() },
+    }
+}
+
+/// Fills in the id or handle each user feed lacks, with one lookup for all of them. A feed that
+/// stays without an id can still be read through FxTwitter.
+priv fn resolve_feeds(mut e: Engine, mut g: Gather, move kinds: Vec<FeedKind>) -> Vec<FeedKind>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let handles: Vec<str> = []
+    let ids: Vec<str> = []
+    for k in kinds {
+        if k is .User { handle, id } {
+            if id is .None {
+                if handle is .Some(h) { handles.push(h.clone()) }
+            } else if id is .Some(user_id) {
+                ids.push(user_id.clone())
+            }
+        }
+    }
+    if handles.is_empty() && ids.is_empty() { return kinds }
+    // Ids and handles do not go stale the way counts do, so the cache serves here even for a
+    // `fresh` read.
+    load_users(mut e, mut g, handles, ids, false, false)?
+    let out: Vec<FeedKind> = []
+    for k in kinds {
+        match k {
+            .User { handle, id } => {
+                let known_handle: Option<str> = handle.clone()
+                let known_id: Option<str> = id.clone()
+                for u in g.users {
+                    let same_handle: bool = match handle {
+                        .Some(h) => std.text.eq_ignore_ascii_case(u.handle, h),
+                        .None => false,
+                    }
+                    let same_id: bool = match id {
+                        .Some(user_id) => u.id == user_id,
+                        .None => false,
+                    }
+                    if !same_handle && !same_id { continue }
+                    known_id = Option.Some(u.id.clone())
+                    known_handle = normalize_handle(u.handle)
+                    break
+                }
+                out.push(FeedKind.User { handle: known_handle, id: known_id })
+            }
+            _ => out.push(k.clone()),
+        }
+    }
+    out
+}
+
+/// Reads one or more feeds: `@handle`, `user:<id>`, `list:<id>`, `home`, `bookmarks`, or their
+/// URLs. Several feeds are read in parallel, each on whichever cookie is free, and merged newest
+/// first without repeats. `opts.cursor` continues a single feed.
+///
+/// A feed read moments ago is served from the store. Otherwise pages are read from the top only
+/// until they meet the posts already known.
+pub fn get_feed(mut e: Engine, targets: [str], opts: EngineOptions) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let kinds: Vec<FeedKind> = []
+    let labels: Vec<str> = []
+    for raw in targets {
+        let kind: FeedKind = feed_kind(raw)?
+        let label: str = feed_label(kind)
+        if labels.contains(label) { continue }
+        labels.push(label)
+        kinds.push(kind)
+    }
+    if kinds.is_empty() { fail EngineError.BadTarget { target: "" } }
+    if opts.cursor is .Some(c) && kinds.len() > 1 { fail EngineError.BadCursor { cursor: c.clone() } }
+    let now: i64 = now_ns()
+    let g: Gather = gather_new(opts.budget, now)
+    let sources: Vec<Source> = []
+    // Labels come from the targets as given, so [[feed_watermark]] finds them without a lookup.
+    let resolved: Vec<FeedKind> = resolve_feeds(mut e, mut g, move kinds)?
+    for i in 0..resolved.len() {
+        sources.push(open_source(mut e, resolved[i], labels[i], opts, opts.limit, .Read, true, now)?)
+    }
+    read_sources(mut e, move g, move sources, std.text.join(labels, ","), opts.limit, opts)?
+}
+
+/// Searches X. `mode` is `latest`, `top` or `media`; empty means `latest`.
+pub fn search(mut e: Engine, query: str, mode: str, opts: EngineOptions) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let text: str = query.trim()
+    if text.is_empty() { fail EngineError.BadTarget { target: query.clone() } }
+    let product: str = if mode.is_empty() || std.text.eq_ignore_ascii_case(mode, "latest") {
+        "Latest"
+    } else if std.text.eq_ignore_ascii_case(mode, "top") {
+        "Top"
+    } else if std.text.eq_ignore_ascii_case(mode, "media") {
+        "Media"
+    } else {
+        fail EngineError.BadTarget { target: "search mode $mode" }
+    }
+    let now: i64 = now_ns()
+    let kind: FeedKind = FeedKind.Search { query: text, product }
+    let label: str = feed_label(kind)
+    let sources: Vec<Source> = [open_source(mut e, kind, label, opts, opts.limit, .Read, true, now)?]
+    read_sources(mut e, gather_new(opts.budget, now), move sources, label, opts.limit, opts)?
+}
+
+/// The name under which [[sync_multiplex_handles]] keeps the watermark of `handles`. Order and
+/// spelling of the handles do not matter.
+pub fn multiplex_target(handles: [str]) -> str {
+    let names: Vec<str> = []
+    for raw in handles {
+        if normalize_handle(raw) is .Some(h) { names.push(h.clone()) }
+    }
+    names.sort()
+    names.dedup()
+    let digest: u64 = std.hash.xxh64(std.text.join(names, ","), 0)
+    "multiplex:$digest"
+}
+
+/// Fetches what any of `handles` posted after `since_id`, or after the last call for the same
+/// handles when it is `.None`. The handles are packed into as few searches as possible, and the
+/// searches run in parallel on different cookies.
+pub fn sync_multiplex_handles(mut e: Engine, handles: [str], since_id: Option<str>) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let target: str = multiplex_target(handles)
+    let since: Option<str> = match since_id {
+        .Some(id) => Option.Some(id.clone()),
+        .None => feed_watermark(mut e, target)?,
+    }
+    let queries: Vec<str> = pack_search_multiplex_queries(handles, since, e.key)
+    if queries.is_empty() { fail EngineError.BadTarget { target: std.text.join(handles.to_vec(), ",") } }
+    let opts: EngineOptions = EngineOptions.defaults()
+    let now: i64 = now_ns()
+    let sources: Vec<Source> = []
+    for q in queries {
+        let kind: FeedKind = FeedKind.Search { query: q.clone(), product: "Latest" }
+        // Not kept: the query text changes with every new `since_id`.
+        sources.push(open_source(mut e, kind, feed_label(kind), opts, MULTIPLEX_LIMIT, .Bulk, false, now)?)
+    }
+    let most: u64 = MULTIPLEX_LIMIT * queries.len()
+    let feed: leech.model.FeedResult = read_sources(mut e, gather_new(.None, now), move sources, target, most, opts)?
+    // After a partial read the watermark stays put, so the next call retries what was missed.
+    if !feed.meta.partial && !feed.item_ids.is_empty() {
+        save_watermark(mut e, target, feed.item_ids, .None, .None, now)?
+    }
+    feed
+}
+
+/// The newest post id seen in a feed, named by a [[get_feed]] target or [[multiplex_target]].
+/// `.None` before its first sync.
+pub fn feed_watermark(mut e: Engine, target: str) -> Option<str> needs { std.sys.Fs } fails { EngineError } {
+    let label: str = if target.starts_with("multiplex:") { target.clone() } else { feed_label(feed_kind(target)?) }
+    let row: Option<leech.store.SyncCursor> = try { leech.store.get_sync_cursor(mut e.store, label)? } catch {
+        err => fail store_failure(err)
+    }
+    match row {
+        .Some(c) => c.newest_id.clone(),
+        .None => .None,
+    }
+}

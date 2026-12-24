@@ -1,0 +1,547 @@
+/// X GraphQL responses from the web, iOS and Android clients.
+///
+/// Timelines differ in where they keep `instructions` and in spelling (`itemContent` / `content`,
+/// `cursorType` / `cursor_type`, `type` / `__typename`), so the walk goes by shape, not by path.
+namespace leech.parser
+
+/// Quotes below a top-level post that are followed: a quoted post and the post it quotes.
+priv const MAX_QUOTE_DEPTH: u64 = 2
+/// How deep below `data` the `instructions` list may sit.
+priv const MAX_TIMELINE_DEPTH: u64 = 8
+
+/// What every post of one response shares.
+priv struct Origin {
+    pub tier: str
+    pub now_ns: i64
+}
+
+priv struct TimelineWalk {
+    pub graph: EntityGraph
+    pub item_ids: Vec<str>
+    pub seen: Set<str>
+    pub top: Option<str>
+    pub bottom: Option<str>
+    pub show_more: Vec<str>
+    pub pinned: Option<str>
+}
+
+priv fn new_walk() -> TimelineWalk {
+    TimelineWalk {
+        graph: new_graph(),
+        item_ids: [],
+        seen: Set.new<str>(),
+        top: .None,
+        bottom: .None,
+        show_more: [],
+        pinned: .None,
+    }
+}
+
+priv fn finish_walk(move w: TimelineWalk) -> ParsedTimeline {
+    let TimelineWalk { graph, item_ids, top, bottom, show_more, pinned, .. } = move w
+    let EntityGraph { posts, users, .. } = move graph
+    ParsedTimeline {
+        item_ids: item_ids,
+        posts: posts,
+        users: users,
+        top_cursor: top,
+        bottom_cursor: bottom,
+        show_more_cursors: show_more,
+        pinned_id: pinned,
+    }
+}
+
+/// Lists `id` as a top-level item once.
+priv fn list_item(mut w: TimelineWalk, id: str) {
+    if w.seen.insert(id.clone()) { w.item_ids.push(id.clone()) }
+}
+
+/// Parses any timeline-shaped response: home, profile, search, list, bookmarks or a conversation.
+///
+/// Promoted posts are left out. Fails when the body is not JSON or holds no `instructions`.
+pub fn parse_timeline(json_body: str, source_tier: str, now_ns: i64) -> ParsedTimeline fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    let data: std.json.DocNode = js_data(root)?
+    let origin: Origin = Origin { tier: source_tier.clone(), now_ns: now_ns }
+    let w: TimelineWalk = new_walk()
+    if !walk_first_instructions(data, 0, origin, mut w) { fail js_missing(root, "timeline instructions") }
+    finish_walk(move w)
+}
+
+priv fn step_is(step: std.json.DocNode, kind: str) -> bool {
+    js_str_is(step, "type", kind) || js_str_is(step, "__typename", kind)
+}
+
+/// Walks the first `instructions` array at or below `n` in-place.
+priv fn walk_first_instructions(n: std.json.DocNode, depth: u64, origin: Origin, mut w: TimelineWalk) -> bool {
+    if n.get("instructions") is .Some(steps) && steps.is_array() {
+        // Pins first, so a pinned post leads the page wherever X put its instruction.
+        let pins: std.json.DocElems = steps.elems()
+        while pins.next(steps) is .Some(step) {
+            if !step_is(step, "TimelinePinEntry") { continue }
+            if js_obj(step, "entry") is .Some(e) { walk_entry(e, origin, true, mut w) }
+        }
+        let rest: std.json.DocElems = steps.elems()
+        while rest.next(steps) is .Some(step) {
+            if step_is(step, "TimelinePinEntry") { continue }
+            if js_obj(step, "entry") is .Some(e) { walk_entry(e, origin, false, mut w) }
+            walk_entries(step, "entries", origin, mut w)
+            walk_entries(step, "moduleItems", origin, mut w)
+        }
+        return true
+    }
+    if depth >= MAX_TIMELINE_DEPTH { return false }
+    let it: std.json.DocFields = n.fields()
+    while it.next(n) is .Some(f) {
+        if f.value.is_object() {
+            if walk_first_instructions(f.value, depth + 1, origin, mut w) { return true }
+        }
+    }
+    false
+}
+
+priv fn walk_entries(step: std.json.DocNode, key: str, origin: Origin, mut w: TimelineWalk) {
+    let .Some(list) = step.get(key) else { return }
+    let it: std.json.DocElems = list.elems()
+    while it.next(list) is .Some(e) { walk_entry(e, origin, false, mut w) }
+}
+
+/// One entry: a post, a cursor, or a module holding several of either.
+priv fn walk_entry(entry: std.json.DocNode, origin: Origin, pinned: bool, mut w: TimelineWalk) {
+    let entry_id: str = js_first_str(entry, ["entryId", "entry_id"]) ?? ""
+    let body: std.json.DocNode = match js_obj(entry, "content") {
+        .Some(c) => c,
+        .None => match js_obj(entry, "item") { .Some(i) => i, .None => return },
+    }
+    if body.get("items") is .Some(items) {
+        let it: std.json.DocElems = items.elems()
+        while it.next(items) is .Some(m) {
+            let id: str = js_first_str(m, ["entryId", "entry_id"]) ?? entry_id.clone()
+            let inner: std.json.DocNode = match js_obj(m, "item") { .Some(i) => i, .None => m }
+            walk_item(inner, id, origin, pinned, mut w)
+        }
+        return
+    }
+    walk_item(body, entry_id, origin, pinned, mut w)
+}
+
+priv fn walk_item(item: std.json.DocNode, entry_id: str, origin: Origin, pinned: bool, mut w: TimelineWalk) {
+    let content: std.json.DocNode = match js_obj(item, "itemContent") {
+        .Some(c) => c,
+        .None => match js_obj(item, "content") { .Some(c) => c, .None => item },
+    }
+    if take_cursor(content, mut w) { return }
+    if parse_user_result_of(content, origin.now_ns) is .Some(user) {
+        add_user(mut w.graph, user.clone())
+        return
+    }
+    if is_promoted(content, entry_id) { return }
+    let hint: str = entry_post_id(entry_id)
+    let .Some(id) = parse_tweet_result_of(content, hint, origin, 0, true, mut w.graph) else { return }
+    if pinned {
+        mark_pinned(mut w.graph, id)
+        w.pinned = .Some(id.clone())
+    }
+    list_item(mut w, id)
+}
+
+priv fn is_promoted(content: std.json.DocNode, entry_id: str) -> bool {
+    entry_id.starts_with("promoted")
+        || js_obj(content, "promotedMetadata").is_some()
+        || js_obj(content, "promoted_metadata").is_some()
+}
+
+/// Records a cursor and answers whether `n` was one. A later cursor replaces an earlier one, which
+/// is how `TimelineReplaceEntry` updates a page.
+priv fn take_cursor(n: std.json.DocNode, mut w: TimelineWalk) -> bool {
+    let .Some(kind) = js_first_str(n, ["cursorType", "cursor_type"]) else { return false }
+    let .Some(value) = js_str(n, "value") else { return true }
+    if kind == "Bottom" {
+        w.bottom = .Some(value)
+    } else if kind == "Top" {
+        w.top = .Some(value)
+    } else if kind.starts_with("ShowMore") {
+        if !w.show_more.contains(value) { w.show_more.push(move value) }
+    }
+    true
+}
+
+/// The post id in an entry id such as `tweet-123` or `conversationthread-1-tweet-123`.
+priv fn entry_post_id(entry_id: str) -> str {
+    let b: [u8] = entry_id
+    let .Some(at) = std.bytes.rfind(b, "tweet-") else { return "" }
+    lead_digits(entry_id[at + 6..entry_id.len()].clone())
+}
+
+/// Parses the `result` post under any spelling of the tweet result wrapper.
+priv fn parse_tweet_result_of(
+    n: std.json.DocNode, hint: str, origin: Origin, quote_depth: u64, follow_retweet: bool, mut g: EntityGraph,
+) -> Option<str> {
+    if n.get("tweet_results") is .Some(tr) {
+        if tr.get("result") is .Some(t) { return parse_post_node(t, hint, origin, quote_depth, follow_retweet, mut g) }
+    }
+    if n.get("tweet_result") is .Some(tr) {
+        if tr.get("result") is .Some(t) { return parse_post_node(t, hint, origin, quote_depth, follow_retweet, mut g) }
+    }
+    if n.get("tweetResult") is .Some(tr) {
+        if tr.get("result") is .Some(t) { return parse_post_node(t, hint, origin, quote_depth, follow_retweet, mut g) }
+    }
+    .None
+}
+
+/// Parses a single-post response.
+///
+/// Answers the requested post, then the other posts embedded in it (retweeted or quoted), then
+/// all authors. The requested post is `.None` when X returned nothing for the id, and carries a
+/// `Tombstone` or `Unavailable` status only when its id is still known.
+pub fn parse_tweet_result(
+    json_body: str, source_tier: str, now_ns: i64,
+) -> (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) fails { ParseError } {
+    let (g, ids): (EntityGraph, Vec<str>) = parse_results(json_body, source_tier, now_ns)?
+    split_focal(move g, ids.get_cloned(0))
+}
+
+/// Parses `TweetResultsByRestIds` (web) and `TweetResultsByIdsQuery` (Android) responses. Posts
+/// embedded in the requested ones are included.
+pub fn parse_tweet_batch(
+    json_body: str, source_tier: str, now_ns: i64,
+) -> (Vec<leech.model.Post>, Vec<leech.model.User>) fails { ParseError } {
+    let (g, _): (EntityGraph, Vec<str>) = parse_results(json_body, source_tier, now_ns)?
+    let EntityGraph { posts, users, .. } = move g
+    (posts, users)
+}
+
+/// Every `result` directly below `data`, with the ids of the requested posts.
+priv fn parse_results(
+    json_body: str, source_tier: str, now_ns: i64,
+) -> (EntityGraph, Vec<str>) fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    let data: std.json.DocNode = js_data(root)?
+    let origin: Origin = Origin { tier: source_tier.clone(), now_ns: now_ns }
+    let g: EntityGraph = new_graph()
+    let ids: Vec<str> = []
+    let it: std.json.DocFields = data.fields()
+    while it.next(data) is .Some(f) {
+        if f.value.is_array() {
+            let et: std.json.DocElems = f.value.elems()
+            while et.next(f.value) is .Some(e) { take_result(e, origin, mut g, mut ids) }
+        } else {
+            take_result(f.value, origin, mut g, mut ids)
+        }
+    }
+    if ids.is_empty() {
+        // An empty result means "no such post"; errors with no data mean the call failed.
+        if js_api_error(root) is .Some(e) && data.len() == 0 { fail e.clone() }
+    }
+    (g, ids)
+}
+
+priv fn take_result(n: std.json.DocNode, origin: Origin, mut g: EntityGraph, mut ids: Vec<str>) {
+    let hint: str = js_id(n, "rest_id") ?? ""
+    if n.get("result") is .Some(r) {
+        if parse_post_node(r, hint, origin, 0, true, mut g) is .Some(id) { ids.push(id.clone()) }
+        return
+    }
+    if parse_tweet_result_of(n, hint, origin, 0, true, mut g) is .Some(id) { ids.push(id.clone()) }
+}
+
+/// Parses a single-user response. `.None` means the account is missing, suspended or withheld.
+pub fn parse_user_result(json_body: str, now_ns: i64) -> Option<leech.model.User> fails { ParseError } {
+    parse_users_batch(json_body, now_ns)?.get_cloned(0)
+}
+
+/// Parses every user directly below `data`, in response order.
+pub fn parse_users_batch(json_body: str, now_ns: i64) -> Vec<leech.model.User> fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    let data: std.json.DocNode = js_data(root)?
+    let out: Vec<leech.model.User> = []
+    let it: std.json.DocFields = data.fields()
+    while it.next(data) is .Some(f) {
+        if f.value.is_array() {
+            let et: std.json.DocElems = f.value.elems()
+            while et.next(f.value) is .Some(e) { take_user(e, now_ns, mut out) }
+        } else {
+            take_user(f.value, now_ns, mut out)
+        }
+    }
+    if out.is_empty() && data.len() == 0 {
+        if js_api_error(root) is .Some(e) { fail e.clone() }
+    }
+    out
+}
+
+priv fn take_user(n: std.json.DocNode, now_ns: i64, mut out: Vec<leech.model.User>) {
+    if n.get("result") is .Some(r) {
+        if parse_user_node(r, now_ns) is .Some(u) { out.push(u.clone()) }
+        return
+    }
+    if parse_user_result_of(n, now_ns) is .Some(u) { out.push(u.clone()) }
+}
+
+/// Parses one post with everything embedded in it and answers its id.
+///
+/// `raw` may be a wrapper that holds part of the post (`card`, `core`) beside the inner `tweet`,
+/// so fields are read from the inner node first and the wrapper second. `hint` is the id known
+/// from outside, for stubs that carry none.
+priv fn parse_post_node(
+    raw: std.json.DocNode, hint: str, origin: Origin, quote_depth: u64, follow_retweet: bool, mut g: EntityGraph,
+) -> Option<str> {
+    let inner: std.json.DocNode = match js_obj(raw, "tweet") { .Some(tw) => tw, .None => raw }
+    let t: std.json.DocNode = if js_obj(inner, "legacy").is_some() {
+        inner
+    } else {
+        match js_obj(inner, "result") { .Some(r) => r, .None => inner }
+    }
+    let known: Option<str> = js_id(t, "rest_id")
+    if js_str_is(t, "__typename", "TweetTombstone") {
+        return add_stub(known ?? hint.clone(), .Tombstone(tombstone_reason(t)), origin, mut g)
+    }
+    if js_str_is(t, "__typename", "TweetUnavailable") {
+        let reason: str = js_str(t, "reason") ?? "Unavailable"
+        return add_stub(known ?? hint.clone(), .Unavailable(reason), origin, mut g)
+    }
+    // Subscriber previews keep the usual fields on the post itself.
+    let legacy: std.json.DocNode = match js_obj_either(t, raw, "legacy") {
+        .Some(l) => l,
+        .None => if t.get("text").is_some() || t.get("full_text").is_some() { t } else { return .None },
+    }
+    let id: str = known ?? js_id(legacy, "id_str") ?? hint.clone()
+    if id.is_empty() { return .None }
+
+    let post: leech.model.Post = build_post(t, raw, legacy, id, origin, mut g)
+    let has_rt: bool = has_embedded_retweet(t, legacy)
+    let quote_wrap: Option<std.json.DocNode> = match js_obj_either(t, raw, "quoted_status_result") {
+        .Some(q) => .Some(q),
+        .None => js_obj_either(t, raw, "quoted_tweet_results"),
+    }
+    let quote: Option<std.json.DocNode> = match quote_wrap {
+        .Some(q) => .Some(match js_obj(q, "result") { .Some(r) => r, .None => q }),
+        .None => .None,
+    }
+    let can_quote: bool = quote_depth < MAX_QUOTE_DEPTH
+    // X stops embedding below some depth and leaves only the quoted id.
+    post.quote_truncated_at_max_depth = post.quoted_id.is_some() && !has_rt
+        && (!can_quote || (quote.is_none() && quote_depth > 0))
+    let quoted_hint: str = match post.quoted_id { .Some(q) => q.clone(), .None => "" }
+    add_post(mut g, move post)
+
+    if has_rt && follow_retweet {
+        // The original carries its own quote; the wrapper's copy would repeat it.
+        if parse_embedded_retweet(t, legacy, origin, quote_depth, mut g) is .Some(original) {
+            link_retweet(mut g, id, original)
+        }
+        return .Some(id)
+    }
+    if quote is .Some(q) && can_quote {
+        let found: Option<str> = parse_post_node(q, quoted_hint, origin, quote_depth + 1, follow_retweet, mut g)
+        if found is .Some(quoted) {
+            link_quote(mut g, id, quoted)
+        } else {
+            // X sends an empty result for a quoted post it no longer shows.
+            let _ = add_stub(quoted_hint, .Unavailable("Unavailable"), origin, mut g)
+        }
+    }
+    .Some(id)
+}
+
+priv fn add_stub(id: str, move status: leech.model.PostStatus, origin: Origin, mut g: EntityGraph) -> Option<str> {
+    if id.is_empty() { return .None }
+    add_post(mut g, stub_post(id, move status, origin.tier, origin.now_ns))
+    .Some(id.clone())
+}
+
+priv fn tombstone_reason(t: std.json.DocNode) -> str {
+    let .Some(stone) = js_obj(t, "tombstone") else { return "Unavailable" }
+    let text: Option<str> = either_str(js_sub_str(stone, "richText", "text"), js_sub_str(stone, "text", "text"))
+    text ?? "Unavailable"
+}
+
+priv fn has_embedded_retweet(t: std.json.DocNode, legacy: std.json.DocNode) -> bool {
+    if legacy.get("retweeted_status_result") is .Some(w) && js_obj(w, "result").is_some() { return true }
+    if legacy.get("retweeted_status_results") is .Some(w) && js_obj(w, "result").is_some() { return true }
+    if t.get("retweeted_status_result") is .Some(w) && js_obj(w, "result").is_some() { return true }
+    if t.get("retweeted_status_results") is .Some(w) && js_obj(w, "result").is_some() { return true }
+    false
+}
+
+priv fn parse_embedded_retweet(
+    t: std.json.DocNode, legacy: std.json.DocNode, origin: Origin, quote_depth: u64, mut g: EntityGraph,
+) -> Option<str> {
+    if legacy.get("retweeted_status_result") is .Some(w) {
+        if js_obj(w, "result") is .Some(r) { return parse_post_node(r, "", origin, quote_depth, false, mut g) }
+    }
+    if legacy.get("retweeted_status_results") is .Some(w) {
+        if js_obj(w, "result") is .Some(r) { return parse_post_node(r, "", origin, quote_depth, false, mut g) }
+    }
+    if t.get("retweeted_status_result") is .Some(w) {
+        if js_obj(w, "result") is .Some(r) { return parse_post_node(r, "", origin, quote_depth, false, mut g) }
+    }
+    if t.get("retweeted_status_results") is .Some(w) {
+        if js_obj(w, "result") is .Some(r) { return parse_post_node(r, "", origin, quote_depth, false, mut g) }
+    }
+    .None
+}
+
+priv fn link_quote(mut g: EntityGraph, id: str, quoted: str) {
+    let .Some(at) = g.post_at.get_cloned_str(id) else { return }
+    if at < g.posts.len() { g.posts[at].quoted_id = .Some(quoted.clone()) }
+}
+
+/// Points a retweet at its original and restores the text X cuts short on the wrapper.
+priv fn link_retweet(mut g: EntityGraph, id: str, original: str) {
+    let .Some(at) = g.post_at.get_cloned_str(id) else { return }
+    let .Some(from) = g.post_at.get_cloned_str(original) else { return }
+    if at >= g.posts.len() || from >= g.posts.len() || at == from { return }
+    let handle: str = g.posts[from].author_handle.clone()
+    let text: str = g.posts[from].text.clone()
+    g.posts[at].is_retweet = true
+    g.posts[at].retweeted_id = .Some(original.clone())
+    if !handle.is_empty() && !text.is_empty() { g.posts[at].text = "RT @$handle: $text" }
+}
+
+/// Builds the post itself and records its author. Embedded posts are linked by the caller.
+priv fn build_post(
+    t: std.json.DocNode, raw: std.json.DocNode, legacy: std.json.DocNode, id: str, origin: Origin, mut g: EntityGraph,
+) -> leech.model.Post {
+    let author_id: str = js_id(legacy, "user_id_str") ?? ""
+    let handle: str = ""
+    let name: str = ""
+    if js_obj_either(t, raw, "core") is .Some(core) {
+        if parse_user_result_of(core, origin.now_ns) is .Some(user) {
+            author_id = user.id.clone()
+            handle = user.handle.clone()
+            name = user.name.clone()
+            add_user(mut g, user.clone())
+        }
+    }
+
+    let links: Vec<TcoLink> = []
+    let urls: Vec<str> = []
+    let hashtags: Vec<str> = []
+    let mentions: Vec<str> = []
+    let raw_text: str = js_first_str(legacy, ["full_text", "text"]) ?? ""
+    let used_note_entities: bool = false
+    if js_obj_either(t, raw, "note_tweet") is .Some(nt) {
+        if nt.get("note_tweet_results") is .Some(ntr) {
+            if ntr.get("result") is .Some(n) {
+                if js_str(n, "text") is .Some(ntext) {
+                    raw_text = ntext
+                    if js_obj(n, "entity_set") is .Some(e) {
+                        collect_links(e, mut links)
+                        collect_strs(e, "urls", "expanded_url", mut urls)
+                        collect_strs(e, "hashtags", "text", mut hashtags)
+                        collect_strs(e, "user_mentions", "screen_name", mut mentions)
+                        used_note_entities = true
+                    }
+                }
+            }
+        }
+    }
+    if js_obj(legacy, "entities") is .Some(e) {
+        collect_links(e, mut links)
+        if !used_note_entities {
+            collect_strs(e, "urls", "expanded_url", mut urls)
+            collect_strs(e, "hashtags", "text", mut hashtags)
+            collect_strs(e, "user_mentions", "screen_name", mut mentions)
+        }
+    }
+
+    let media: Vec<leech.model.Media> = []
+    let got_media: bool = false
+    if legacy.get("extended_entities") is .Some(ee) {
+        if ee.get("media") is .Some(list) {
+            collect_media(list, mut media)
+            got_media = true
+        }
+    }
+    if !got_media {
+        if legacy.get("entities") is .Some(ent) {
+            if ent.get("media") is .Some(list) { collect_media(list, mut media) }
+        }
+    }
+    let card: CardParts = match post_card(t, raw) {
+        .Some(c) => parse_card(c, links),
+        .None => empty_card(),
+    }
+    let CardParts { poll, link, media: card_media } = move card
+    for m in move card_media { push_media(mut media, move m) }
+
+    let created_at: str = js_text(legacy, "created_at")
+    let epoch: i64 = post_epoch(created_at, id)
+    let retweeted: Option<str> = js_id(legacy, "retweeted_status_id_str")
+    leech.model.Post {
+        id: id.clone(),
+        author_id: author_id,
+        author_handle: handle,
+        author_name: name,
+        text: render_text(raw_text, links),
+        created_at: created_at,
+        created_at_epoch: epoch,
+        lang: js_str(legacy, "lang"),
+        conversation_id: js_id(legacy, "conversation_id_str") ?? "",
+        in_reply_to_id: js_id(legacy, "in_reply_to_status_id_str"),
+        in_reply_to_user_id: js_id(legacy, "in_reply_to_user_id_str"),
+        is_pinned: false,
+        is_retweet: retweeted.is_some() || raw_text.starts_with("RT @"),
+        retweeted_id: retweeted,
+        quoted_id: quoted_id_of(t, raw, legacy),
+        quote_truncated_at_max_depth: false,
+        status: .Available,
+        metrics: leech.model.Metrics {
+            likes: js_count(legacy, "favorite_count") ?? 0,
+            retweets: js_count(legacy, "retweet_count") ?? 0,
+            replies: js_count(legacy, "reply_count") ?? 0,
+            quotes: js_count(legacy, "quote_count") ?? 0,
+            bookmarks: js_count(legacy, "bookmark_count") ?? 0,
+            views: view_count(t, raw),
+        },
+        media: media,
+        urls: urls,
+        hashtags: hashtags,
+        mentions: mentions,
+        article: post_article(t, raw),
+        poll: poll,
+        card: link,
+        source_tier: origin.tier.clone(),
+        fetched_at_ns: origin.now_ns,
+    }
+}
+
+priv fn post_card(t: std.json.DocNode, raw: std.json.DocNode) -> Option<std.json.DocNode> from { t, raw } {
+    if js_obj_either(t, raw, "card") is .Some(c) { return .Some(c) }
+    js_obj_either(t, raw, "tweet_card")
+}
+
+priv fn post_article(t: std.json.DocNode, raw: std.json.DocNode) -> Option<leech.model.Article> {
+    let .Some(a) = js_obj_either(t, raw, "article") else { return .None }
+    let .Some(ar) = a.get("article_results") else { return .None }
+    let .Some(result) = ar.get("result") else { return .None }
+    if result.is_object() { .Some(parse_article(result)) } else { .None }
+}
+
+priv fn view_count(t: std.json.DocNode, raw: std.json.DocNode) -> Option<u64> {
+    if js_obj_either(t, raw, "views") is .Some(v) {
+        let n: Option<u64> = js_count(v, "count")
+        if n.is_some() { return n }
+    }
+    let .Some(info) = js_obj_either(t, raw, "view_count_info") else { return .None }
+    js_count(info, "count")
+}
+
+/// The quoted id, including the bare reference X leaves where it stops embedding.
+priv fn quoted_id_of(t: std.json.DocNode, raw: std.json.DocNode, legacy: std.json.DocNode) -> Option<str> {
+    let direct: Option<str> = js_id(legacy, "quoted_status_id_str")
+    if direct.is_some() { return direct }
+    let .Some(r) = js_obj_either(t, raw, "quotedRefResult") else { return .None }
+    let .Some(target) = js_obj(r, "result") else { return .None }
+    let inner: std.json.DocNode = match js_obj(target, "tweet") { .Some(tw) => tw, .None => target }
+    let unwrapped: std.json.DocNode = if js_obj(inner, "legacy").is_some() {
+        inner
+    } else {
+        match js_obj(inner, "result") { .Some(res) => res, .None => inner }
+    }
+    js_id(unwrapped, "rest_id")
+}

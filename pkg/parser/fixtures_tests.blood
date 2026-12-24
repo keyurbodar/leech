@@ -1,0 +1,121 @@
+/// JSON builders shared by the parser tests.
+namespace leech.parser
+
+priv const NOW: i64 = 1_700_000_000_000_000_000
+
+/// A `result` user in the `legacy` shape.
+priv fn json_user(id: str, handle: str) -> str {
+    let out: str = r#"{"__typename":"User","rest_id":""#
+    out.push(id)
+    out.push(r#"","is_blue_verified":true,"legacy":{"screen_name":""#)
+    out.push(handle)
+    out.push(r#"","name":"Test Name","description":"bio","followers_count":10,"friends_count":5,"statuses_count":7,"created_at":"Wed Oct 10 20:19:24 +0000 2018"}}"#)
+    out
+}
+
+/// A `result` post. `extra` is spliced after the last top-level member and `legacy_extra` after
+/// the last `legacy` member, each starting with a comma when not empty.
+priv fn json_tweet(id: str, text: str, legacy_extra: str, extra: str) -> str {
+    let out: str = r#"{"__typename":"Tweet","rest_id":""#
+    out.push(id)
+    out.push(r#"","core":{"user_results":{"result":"#)
+    out.push(json_user("42", "alice"))
+    out.push(r#"}},"views":{"count":"1234","state":"EnabledWithCount"},"legacy":{"created_at":"Wed Oct 10 20:19:24 +0000 2018","conversation_id_str":""#)
+    out.push(id)
+    out.push(r#"","full_text":""#)
+    out.push(text)
+    out.push(r#"","lang":"en","user_id_str":"42","favorite_count":3,"retweet_count":2,"reply_count":1,"quote_count":4,"bookmark_count":5"#)
+    out.push(legacy_extra)
+    out.push("}")
+    out.push(extra)
+    out.push("}")
+    out
+}
+
+/// A web timeline entry holding `tweet`.
+priv fn json_entry(id: str, tweet: str) -> str {
+    let out: str = r#"{"entryId":"tweet-"#
+    out.push(id)
+    out.push(r#"","content":{"entryType":"TimelineTimelineItem","itemContent":{"itemType":"TimelineTweet","tweet_results":{"result":"#)
+    out.push(tweet)
+    out.push("}}}}")
+    out
+}
+
+priv fn json_timeline(instructions: str) -> str {
+    let out: str = r#"{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":["#
+    out.push(instructions)
+    out.push("]}}}}}}")
+    out
+}
+
+priv fn json_add_entries(entries: str) -> str {
+    let out: str = r#"{"type":"TimelineAddEntries","entries":["#
+    out.push(entries)
+    out.push("]}")
+    out
+}
+
+priv fn json_result(tweet: str) -> str {
+    let out: str = r#"{"data":{"tweetResult":{"result":"#
+    out.push(tweet)
+    out.push("}}}")
+    out
+}
+
+/// An article with every block type. `entity_map` is the raw JSON of its `entityMap`.
+priv fn json_article(entity_map: str) -> str {
+    let out: str = r##",
+"article":{"article_results":{"result":{"rest_id":"900","title":"On Parsing","preview_text":"Short",
+"cover_media":{"media_id":"m0","media_info":{"original_img_url":"https://pbs.twimg.com/cover.jpg"}},
+"media_entities":[
+ {"media_id":"m1","media_info":{"original_img_url":"https://pbs.twimg.com/one.jpg"}},
+ {"media_id":"m2","media_info":{"preview_image":{"original_img_url":"https://pbs.twimg.com/p.jpg"},
+  "variants":[{"content_type":"video/mp4","bit_rate":100,"url":"https://video.twimg.com/lo.mp4"},
+              {"content_type":"video/mp4","bit_rate":900,"url":"https://video.twimg.com/hi.mp4"}]}}],
+"content_state":{"blocks":[
+ {"type":"header-one","text":"Title","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"unstyled","text":"A bold link","entityRanges":[{"key":0,"offset":7,"length":4}],
+  "inlineStyleRanges":[{"offset":2,"length":5,"style":"Bold"}]},
+ {"type":"header-two","text":"Two","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"header-three","text":"Three","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"blockquote","text":"Quoted","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"unordered-list-item","text":"dot","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"ordered-list-item","text":"one","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"ordered-list-item","text":"two","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"code-block","text":"let x = 1","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"code-block","text":"x","entityRanges":[],"inlineStyleRanges":[]},
+ {"type":"atomic","text":" ","entityRanges":[{"key":1,"offset":0,"length":1}],"inlineStyleRanges":[]},
+ {"type":"atomic","text":" ","entityRanges":[{"key":2,"offset":0,"length":1}],"inlineStyleRanges":[]},
+ {"type":"atomic","text":" ","entityRanges":[{"key":3,"offset":0,"length":1}],"inlineStyleRanges":[]},
+ {"type":"atomic","text":" ","entityRanges":[{"key":4,"offset":0,"length":1}],"inlineStyleRanges":[]},
+ {"type":"atomic","text":" ","entityRanges":[{"key":5,"offset":0,"length":1}],"inlineStyleRanges":[]}
+],"entityMap":"##
+    out.push(entity_map)
+    out.push("}}}}")
+    out
+}
+
+priv const ENTITY_OBJECT: str = r#"{
+"0":{"type":"LINK","data":{"url":"https://example.com/a(b)"}},
+"1":{"type":"MEDIA","data":{"caption":"Pic","mediaItems":[{"mediaId":"m1"}]}},
+"2":{"type":"MEDIA","data":{"mediaItems":[{"mediaId":"m2"}]}},
+"3":{"type":"TWEET","data":{"tweetId":"777"}},
+"4":{"type":"MARKDOWN","data":{"markdown":"| a | b |"}},
+"5":{"type":"DIVIDER","data":{}}}"#
+
+priv const ENTITY_ARRAY: str = r#"[
+{"key":"0","value":{"type":"LINK","data":{"url":"https://example.com/a(b)"}}},
+{"key":"1","value":{"type":"MEDIA","data":{"caption":"Pic","mediaItems":[{"mediaId":"m1"}]}}},
+{"key":"2","value":{"type":"MEDIA","data":{"mediaItems":[{"mediaId":"m2"}]}}},
+{"key":"3","value":{"type":"TWEET","data":{"tweetId":"777"}}},
+{"key":"4","value":{"type":"MARKDOWN","data":{"markdown":"| a | b |"}}},
+{"key":"5","value":{"type":"DIVIDER","data":{}}}]"#
+
+/// The post with `id`, which the test expects to be present.
+priv fn post_with(posts: Vec<leech.model.Post>, id: str) -> leech.model.Post {
+    for p in posts {
+        if p.id == id { return p.clone() }
+    }
+    stub_post("missing", .Unavailable("not in the result"), "", 0)
+}

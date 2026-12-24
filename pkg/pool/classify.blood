@@ -1,0 +1,85 @@
+namespace leech.pool
+
+/// Who pays for a failed request.
+@derive(Copy, Eq, Show)
+pub enum FailureKind {
+    /// The bucket: it is parked until its window resets.
+    RateLimited,
+    /// The cookie, for good: its session is revoked or suspended.
+    AuthDead,
+    /// The cookie, for a while: X wants the account checked.
+    Challenged,
+    /// The cookie, briefly: a network or server error.
+    Transient,
+    /// Nobody: Leech's query id or parameters are out of date.
+    SchemaDrift,
+}
+
+/// What the `errors` array of a body says.
+priv struct ErrorScan {
+    priv dead: bool = false,
+    priv challenged: bool = false,
+    priv limited: bool = false,
+    priv drifted: bool = false,
+}
+
+priv fn note_code(mut scan: ErrorScan, code: i64) {
+    match code {
+        32 | 64 | 89 | 37 => { scan.dead = true },
+        326 | 226 => { scan.challenged = true },
+        88 => { scan.limited = true },
+        _ => {},
+    }
+}
+
+/// Reads one error's own code. GraphQL repeats it under `extensions`.
+priv fn note_error(mut scan: ErrorScan, error: std.json.Cursor) fails { std.json.Bad } {
+    if !(error.kind()? is .Object) { return }
+    for key in ["message", "name"] {
+        if error.get_field(key)? is .Some(text) {
+            if (text.kind()? is .Str) && text.as_str()?.contains("PersistedQueryNotFound") { scan.drifted = true }
+        }
+    }
+    if error.get_field("code")? is .Some(code) {
+        if code.kind()? is .Number { note_code(mut scan, code.as_i64()?) }
+    }
+    let .Some(extensions) = error.get_field("extensions")? else { return }
+    if !(extensions.kind()? is .Object) { return }
+    let .Some(code) = extensions.get_field("code")? else { return }
+    match code.kind()? {
+        .Number => note_code(mut scan, code.as_i64()?),
+        .Str => { if code.as_str()? == "PERSISTED_QUERY_NOT_FOUND" { scan.drifted = true } },
+        _ => {},
+    }
+}
+
+/// Only the `errors` array is read: a post may quote any of these codes or words.
+priv fn scan_errors(mut scan: ErrorScan, body: str) fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    if !(root.kind()? is .Object) { return }
+    let .Some(errors) = root.get_field("errors")? else { return }
+    if !(errors.kind()? is .Array) { return }
+    while errors.next_elem()? is .Some(error) {
+        note_error(mut scan, error)?
+    }
+}
+
+/// Decides who pays for a failed response. An X error code outranks the HTTP status, since X sends
+/// several of them with `200` or `403`; among codes the most lasting verdict wins.
+pub fn classify_x_error(status: u16, body: str) -> FailureKind {
+    let scan: ErrorScan = ErrorScan {}
+    // A body that is not JSON, or is cut short, leaves whatever was read before the break.
+    try { scan_errors(mut scan, body)? } catch { _ => () }
+    if scan.dead { return FailureKind.AuthDead }
+    if scan.challenged { return FailureKind.Challenged }
+    if scan.limited { return FailureKind.RateLimited }
+    if scan.drifted { return FailureKind.SchemaDrift }
+    if status >= 300 && status < 500 && body.contains("/account/access") { return FailureKind.Challenged }
+    match status {
+        429 => FailureKind.RateLimited,
+        401 => FailureKind.AuthDead,
+        403 => FailureKind.Challenged,
+        400 | 404 | 422 => FailureKind.SchemaDrift,
+        _ => FailureKind.Transient,
+    }
+}

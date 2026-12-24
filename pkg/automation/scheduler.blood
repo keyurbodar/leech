@@ -1,0 +1,332 @@
+/// Runs the `[[schedules]]` of the config: polls feeds on a cron clock, turns new posts into
+/// [[AutomationEvent]]s and hands them to Lua hooks.
+///
+/// The scheduler owns no thread and no timer. Its caller asks [[Scheduler.next_due_ns]] when to
+/// come back and calls [[Scheduler.run_due]] then.
+namespace leech.automation
+
+/// Posts read per target by one `sync_user` or `sync_list` run.
+priv const SYNC_LIMIT: u64 = 40
+
+/// Longest script file accepted, in bytes.
+priv const MAX_SCRIPT_BYTES: u64 = 1_048_576
+
+/// Most posts named in one event.
+priv const MAX_EVENT_POSTS: u64 = 100
+
+/// What a schedule does when it fires.
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    /// Watches many handles through a few packed searches.
+    SearchMultiplex,
+    SyncList,
+    SyncUser,
+    /// Only runs the script, with no posts.
+    LuaScript,
+}
+
+/// Reads the `strategy` key of a schedule.
+pub fn parse_strategy(name: str) -> Option<Strategy> {
+    if name == "search_multiplex" { return Option.Some(Strategy.SearchMultiplex) }
+    if name == "sync_list" { return Option.Some(Strategy.SyncList) }
+    if name == "sync_user" { return Option.Some(Strategy.SyncUser) }
+    if name == "lua_script" { return Option.Some(Strategy.LuaScript) }
+    .None
+}
+
+/// One schedule as status displays show it.
+@derive(Eq, Show)
+pub struct ScheduleView {
+    pub name: str
+    pub cron: str
+    pub strategy: str
+    /// `.None` when the expression never matches again.
+    pub next_run_ns: Option<i64>
+    pub last_run_ns: Option<i64>
+    pub last_error: Option<str>
+}
+
+priv struct Job {
+    priv cfg: leech.config_store.ScheduleConfig
+    priv strategy: Strategy
+    priv cron: schedule.CronSchedule
+    priv next_run_ns: Option<i64>
+    priv last_run_ns: Option<i64>
+    priv last_error: Option<str>
+    priv logs: Vec<str>
+}
+
+/// Every configured schedule and when each one is due.
+pub struct Scheduler {
+    priv jobs: Vec<Job>
+}
+
+/// Replaces a leading `~` in the script paths. [[Scheduler.new]] takes paths as they are.
+pub fn expand_script_paths(schedules: [leech.config_store.ScheduleConfig]) -> Vec<leech.config_store.ScheduleConfig> needs { std.sys.Env } {
+    let out: Vec<leech.config_store.ScheduleConfig> = []
+    for s in schedules {
+        let one: leech.config_store.ScheduleConfig = s.clone()
+        if s.script is .Some(path) { one.script = Option.Some(leech.config_store.expand_tilde(path)) }
+        out.push(one)
+    }
+    out
+}
+
+/// Checks every schedule and works out its first run after `now_ns` (UTC wall clock). One bad
+/// schedule fails the whole call, so a typo is seen at startup rather than never.
+pub fn Scheduler.new(schedules: [leech.config_store.ScheduleConfig], now_ns: i64) -> Scheduler fails { AutomationError } {
+    let jobs: Vec<Job> = []
+    for s in schedules {
+        if s.name.is_empty() { fail AutomationError.BadSchedule { schedule: s.name.clone(), message: "a schedule needs a name" } }
+        if jobs.any({ j => j.cfg.name == s.name }) {
+            fail AutomationError.BadSchedule { schedule: s.name.clone(), message: "the name is used twice" }
+        }
+        let cron: schedule.CronSchedule = try { schedule.CronSchedule.parse(s.cron)? } catch {
+            e => fail AutomationError.BadCron { schedule: s.name.clone(), message: "$e" }
+        }
+        let .Some(strategy) = parse_strategy(s.strategy) else {
+            fail AutomationError.BadSchedule { schedule: s.name.clone(), message: "unknown strategy \"${s.strategy}\"" }
+        }
+        if strategy is .LuaScript {
+            if s.script is .None { fail AutomationError.BadSchedule { schedule: s.name.clone(), message: "lua_script needs a script" } }
+        } else if s.targets.is_empty() {
+            fail AutomationError.BadSchedule { schedule: s.name.clone(), message: "no targets" }
+        }
+        jobs.push(Job {
+            next_run_ns: schedule.CronSchedule.next_after_utc(cron, now_ns),
+            cfg: s.clone(),
+            strategy,
+            cron,
+            last_run_ns: .None,
+            last_error: .None,
+            logs: [],
+        })
+    }
+    Scheduler { jobs }
+}
+
+/// When the next schedule is due, or `.None` when none ever will be.
+pub fn Scheduler.next_due_ns(s: Scheduler) -> Option<i64> {
+    let soonest: Option<i64> = .None
+    for j in s.jobs {
+        let .Some(at) = j.next_run_ns else { continue }
+        let sooner: bool = match soonest {
+            .Some(best) => at < best,
+            .None => true,
+        }
+        if sooner { soonest = Option.Some(at) }
+    }
+    soonest
+}
+
+/// Every schedule, in config order.
+pub fn Scheduler.views(s: Scheduler) -> Vec<ScheduleView> {
+    let out: Vec<ScheduleView> = []
+    for j in s.jobs {
+        out.push(ScheduleView {
+            name: j.cfg.name.clone(),
+            cron: j.cfg.cron.clone(),
+            strategy: j.cfg.strategy.clone(),
+            next_run_ns: j.next_run_ns.clone(),
+            last_run_ns: j.last_run_ns.clone(),
+            last_error: j.last_error.clone(),
+        })
+    }
+    out
+}
+
+/// Takes the lines scripts have logged since the last call, each after its schedule's name.
+pub fn Scheduler.take_logs(mut s: Scheduler) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in mut s.jobs {
+        for line in std.mem.take(mut j.logs) { out.push("${j.cfg.name}: $line") }
+    }
+    out
+}
+
+/// Runs every schedule due at `now_ns` and returns the events in order. Runs missed while the
+/// process was busy or asleep collapse into one. A schedule that fails keeps its place in the
+/// clock, and [[Scheduler.views]] shows its error; the others still run.
+pub fn Scheduler.run_due(mut s: Scheduler, mut e: leech.engine.Engine, now_ns: i64) -> Vec<AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let out: Vec<AutomationEvent> = []
+    for i in 0..s.jobs.len() {
+        let due: bool = match s.jobs[i].next_run_ns {
+            .Some(at) => at <= now_ns,
+            .None => false,
+        }
+        if !due { continue }
+        s.jobs[i].next_run_ns = schedule.CronSchedule.next_after_utc(s.jobs[i].cron, now_ns)
+        // The failure is on record in `last_error`.
+        let events: Vec<AutomationEvent> = run_job(mut s.jobs[i], mut e, now_ns) ?? []
+        out.append_move(move events)
+    }
+    out
+}
+
+/// Runs the schedule called `name` now, whatever its clock says. The clock is left alone.
+pub fn Scheduler.run_by_name(mut s: Scheduler, mut e: leech.engine.Engine, name: str) -> Vec<AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { AutomationError }
+{
+    let .Some(i) = s.jobs.find_index({ j => j.cfg.name == name }) else {
+        fail AutomationError.UnknownSchedule { name: name.clone() }
+    }
+    run_job(mut s.jobs[i], mut e, std.sys.Clock.wall().ns)?
+}
+
+/// Runs one job and records how it went.
+priv fn run_job(mut j: Job, mut e: leech.engine.Engine, now_ns: i64) -> Vec<AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { AutomationError }
+{
+    j.last_run_ns = Option.Some(now_ns)
+    let result: Result<Vec<AutomationEvent>, AutomationError> = try job_events(mut j, mut e, now_ns)
+    match move result {
+        .Ok(events) => {
+            j.last_error = .None
+            events
+        }
+        .Err(err) => {
+            j.last_error = Option.Some("$err")
+            fail err
+        }
+    }
+}
+
+priv fn job_events(mut j: Job, mut e: leech.engine.Engine, now_ns: i64) -> Vec<AutomationEvent>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { AutomationError }
+{
+    // Read the script first: a missing file should not cost requests or move a watermark.
+    let source: Option<str> = match j.cfg.script {
+        .Some(path) => Option.Some(read_script(path)?),
+        .None => .None,
+    }
+    let posts: Vec<leech.model.Post> = new_posts(j.cfg, j.strategy, mut e)?
+    let events: Vec<AutomationEvent> = []
+    if posts.len() > 0 && j.cfg.emit_mcp_event { events.push(posts_event(j.cfg.name, posts, now_ns)) }
+    let .Some(code) = source else { return events }
+    if posts.is_empty() && !(j.strategy is .LuaScript) { return events }
+    let outcome: LuaOutcome = run_lua(mut e, code, posts, now_ns)?
+    let LuaOutcome { events: emitted, logs } = move outcome
+    j.logs.append_move(move logs)
+    events.append_move(move emitted)
+    events
+}
+
+priv fn read_script(path: str) -> str needs { std.sys.Fs } fails { AutomationError } {
+    if path.starts_with("~") {
+        fail AutomationError.Script { message: "$path: expand ~ with expand_script_paths first" }
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail AutomationError.Script { message: "$path: $kind" }
+        std.Malformed { .. } => fail AutomationError.Script { message: "$path is not UTF-8 text" }
+    }
+    if text.len() > MAX_SCRIPT_BYTES { fail AutomationError.Script { message: "$path is too large" } }
+    text
+}
+
+priv fn engine_error(err: leech.engine.EngineError) -> AutomationError { AutomationError.Engine { message: "$err" } }
+
+/// Posts that appeared since the schedule last ran, newest first. The first run of a target only
+/// records where it stands, so starting to watch a busy account does not announce its history.
+priv fn new_posts(cfg: leech.config_store.ScheduleConfig, strategy: Strategy, mut e: leech.engine.Engine) -> Vec<leech.model.Post>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { AutomationError }
+{
+    match strategy {
+        .LuaScript => [],
+        .SearchMultiplex => {
+            let target: str = leech.engine.multiplex_target(cfg.targets)
+            let since: Option<str> = try { leech.engine.feed_watermark(mut e, target)? } catch {
+                err => fail engine_error(err)
+            }
+            let feed: leech.model.FeedResult = try {
+                leech.engine.sync_multiplex_handles(mut e, cfg.targets, since)?
+            } catch { err => fail engine_error(err) }
+            posts_after(feed, since)
+        }
+        .SyncList | .SyncUser => {
+            let opts: leech.engine.EngineOptions = leech.engine.EngineOptions.defaults()
+            opts.fresh = true
+            opts.limit = SYNC_LIMIT
+            let out: Vec<leech.model.Post> = []
+            for raw in cfg.targets {
+                let target: str = sync_target(strategy, raw)
+                let since: Option<str> = try { leech.engine.feed_watermark(mut e, target)? } catch {
+                    err => fail engine_error(err)
+                }
+                let feed: leech.model.FeedResult = try { leech.engine.get_feed(mut e, [target], opts)? } catch {
+                    err => fail engine_error(err)
+                }
+                for p in move posts_after(feed, since) {
+                    // Two lists may carry the same post.
+                    if !out.any({ seen => seen.id == p.id }) { out.push(p) }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// A list may be configured by its bare id.
+priv fn sync_target(strategy: Strategy, raw: str) -> str {
+    if strategy is .SyncList && leech.engine.is_numeric_id(raw) { "list:$raw" } else { raw.clone() }
+}
+
+/// The feed's own posts newer than `since`, reposts included. Empty when `since` is `.None`.
+pub fn posts_after(feed: leech.model.FeedResult, since: Option<str>) -> Vec<leech.model.Post> {
+    let .Some(mark) = since else { return [] }
+    let out: Vec<leech.model.Post> = []
+    for id in feed.item_ids {
+        if !leech.engine.id_is_newer(id, mark) { continue }
+        for p in feed.posts {
+            if p.id != id { continue }
+            if p.status is .Available { out.push(p.clone()) }
+            break
+        }
+    }
+    out
+}
+
+priv fn posts_event(name: str, posts: Vec<leech.model.Post>, now_ns: i64) -> AutomationEvent {
+    let ids: Vec<str> = []
+    let authors: Vec<str> = []
+    for p in posts {
+        if ids.len() < MAX_EVENT_POSTS { ids.push(p.id.clone()) }
+        let author: str = "@${p.author_handle}"
+        if authors.len() < 5 && !authors.contains(author) { authors.push(author) }
+    }
+    let noun: str = if posts.len() == 1 { "post" } else { "posts" }
+    let names: str = std.text.join(authors, ", ")
+    AutomationEvent {
+        topic: name.clone(),
+        resource_uri: watch_uri(name),
+        summary: "${posts.len()} new $noun from $names",
+        post_ids: ids,
+        timestamp_ns: now_ns,
+    }
+}
+
+/// Runs `source` to completion, answering its cache searches from the engine.
+pub fn run_lua(mut e: leech.engine.Engine, source: str, posts: [leech.model.Post], now_ns: i64) -> LuaOutcome
+    needs { std.sys.Fs } fails { AutomationError }
+{
+    let runner: LuaRunner = LuaRunner.new(leech.engine.Engine.hash_key(e))
+    // The runner refuses a search past its cap, which ends this loop.
+    for _ in 0..=MAX_SEARCHES_PER_RUN {
+        match runner.step(source, posts, now_ns)? {
+            .Done { outcome } => return outcome,
+            .NeedsSearch { search } => {
+                let found: leech.model.FeedResult = try {
+                    leech.engine.query_cache(mut e, search.query, search.limit)?
+                } catch { err => fail engine_error(err) }
+                let leech.model.FeedResult { posts: hits, .. } = move found
+                runner.answer(move search, move hits)
+            }
+        }
+    }
+    fail AutomationError.Script { message: "a script may make at most ${MAX_SEARCHES_PER_RUN} cache searches" }
+}

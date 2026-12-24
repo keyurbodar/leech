@@ -1,0 +1,361 @@
+/// Token-efficient Markdown for posts, users and pool status, shared by MCP tools and the CLI.
+///
+/// Every post is written in full at most once: a repeated quote or thread member becomes a one-line
+/// reference to its id.
+namespace leech.mcp
+
+/// Deepest quote nesting written out; deeper quotes are referenced by id.
+pub const MAX_RENDERED_QUOTE_DEPTH: u64 = 3
+
+/// Vote counts above this are written without a percentage, so `votes * 100` cannot overflow.
+priv const MAX_PERCENT_VOTES: u64 = 1_000_000_000_000
+
+/// Writes each line of `text` behind `prefix`, ending every line with a newline.
+priv fn push_lines(mut out: std.bytes.Bytes, prefix: str, text: str) {
+    let at: u64 = 0
+    while at <= text.len() {
+        let end: u64 = text.find_from("\n", at) ?? text.len()
+        out.push_str(prefix)
+        if end > at {
+            out.push_str(text[at..end])
+        }
+        out.push_byte('\n')
+        at = end + 1
+    }
+}
+
+/// Appends ` · name count` when `count` is not zero.
+priv fn push_count(mut line: str, name: str, count: u64) {
+    if count == 0 { return }
+    if !line.is_empty() { line.push(" · ") }
+    line.push(name)
+    line.push(" ")
+    std.text.push_u64(mut line, count)
+}
+
+/// The permalink of `p`; a post whose author is unknown uses X's author-independent form.
+pub fn post_url(p: leech.model.Post) -> str {
+    if p.author_handle.is_empty() {
+        "https://x.com/i/status/${p.id}"
+    } else {
+        "https://x.com/${p.author_handle}/status/${p.id}"
+    }
+}
+
+priv fn media_name(kind: leech.model.MediaKind) -> str {
+    match kind {
+        .Photo => "photo",
+        .Video => "video",
+        .AnimatedGif => "gif",
+    }
+}
+
+priv fn push_media(mut out: std.bytes.Bytes, prefix: str, media: Vec<leech.model.Media>) {
+    for m in media {
+        let line: str = "- ${media_name(m.kind)}: ${m.url}"
+        if m.duration_ms is .Some(ms) && ms > 0 {
+            line.push(" (${ms / 1000}s)")
+        }
+        if m.alt_text is .Some(alt) && !alt.is_empty() {
+            line.push(" alt: ")
+            line.push(alt.replace("\n", " "))
+        }
+        push_lines(mut out, prefix, line)
+    }
+}
+
+priv fn push_poll(mut out: std.bytes.Bytes, prefix: str, poll: leech.model.Poll) {
+    let head: str = "Poll (${poll.total_votes} votes"
+    if poll.ends_at is .Some(ends) {
+        head.push(", ends $ends")
+    }
+    head.push("):")
+    push_lines(mut out, prefix, head)
+    for c in poll.choices {
+        let line: str = "- ${c.label}: ${c.votes}"
+        if poll.total_votes > 0 && c.votes <= poll.total_votes && c.votes <= MAX_PERCENT_VOTES {
+            line.push(" (${c.votes * 100 / poll.total_votes}%)")
+        }
+        push_lines(mut out, prefix, line)
+    }
+}
+
+priv fn push_card(mut out: std.bytes.Bytes, prefix: str, card: leech.model.LinkCard) {
+    let title: str = match card.title {
+        .Some(t) => t.clone(),
+        .None => match card.domain {
+            .Some(d) => d.clone(),
+            .None => card.url.clone(),
+        },
+    }
+    let line: str = "Card: [$title](${card.url})"
+    if card.description is .Some(d) && !d.is_empty() {
+        line.push(" ")
+        line.push(d.replace("\n", " "))
+    }
+    push_lines(mut out, prefix, line)
+}
+
+priv fn push_article(mut out: std.bytes.Bytes, prefix: str, article: leech.model.Article) {
+    push_lines(mut out, prefix, "#### Article: ${article.title}")
+    if article.is_full_content && !article.markdown.is_empty() {
+        push_lines(mut out, prefix, article.markdown)
+        return
+    }
+    let body: str = if article.markdown.is_empty() { article.preview_text.clone() } else { article.markdown.clone() }
+    if !body.is_empty() {
+        push_lines(mut out, prefix, body)
+    }
+    push_lines(mut out, prefix, "[article preview only]")
+}
+
+/// Links worth repeating: expanded URLs that neither the text nor the card already shows.
+priv fn push_links(mut out: std.bytes.Bytes, prefix: str, p: leech.model.Post) {
+    let card_url: str = match p.card {
+        .Some(c) => c.url.clone(),
+        .None => "",
+    }
+    for u in p.urls {
+        if u != card_url && !p.text.contains(u) {
+            push_lines(mut out, prefix, "- link: $u")
+        }
+    }
+}
+
+priv fn metrics_line(m: leech.model.Metrics) -> str {
+    let line: str = ""
+    push_count(mut line, "likes", m.likes)
+    push_count(mut line, "reposts", m.retweets)
+    push_count(mut line, "replies", m.replies)
+    push_count(mut line, "quotes", m.quotes)
+    push_count(mut line, "bookmarks", m.bookmarks)
+    push_count(mut line, "views", m.views ?? 0)
+    line
+}
+
+priv fn post_heading(p: leech.model.Post, label: str) -> str {
+    let head: str = "### "
+    if !label.is_empty() {
+        head.push(label)
+        head.push(" ")
+    }
+    head.push("@${p.author_handle}")
+    if !p.author_name.is_empty() && p.author_name != p.author_handle {
+        head.push(" (${p.author_name.replace("\n", " ")})")
+    }
+    if !p.created_at.is_empty() {
+        head.push(" · ${p.created_at}")
+    }
+    if p.is_pinned { head.push(" · pinned") }
+    if p.is_retweet { head.push(" · repost") }
+    head
+}
+
+/// Writes the post a quote or repost points at: nested in full the first time, by id afterwards or
+/// when it was never fetched.
+priv fn push_reference(
+    feed: leech.model.FeedResult,
+    index: Map<str, u64>,
+    kind: str,
+    id: str,
+    prefix: str,
+    depth: u64,
+    mut seen: Set<str>,
+    mut out: std.bytes.Bytes,
+) {
+    let nested: str = "$prefix> "
+    if index.lookup(id) is .Some(at) {
+        if depth < MAX_RENDERED_QUOTE_DEPTH && !seen.contains(id) {
+            push_post(feed, index, feed.posts[at], "", nested, depth + 1, mut seen, mut out)
+            return
+        }
+    }
+    let note: str = if seen.contains(id) { "shown above" } else { "not expanded" }
+    push_lines(mut out, nested, "$kind post $id ($note)")
+}
+
+/// Writes one post and whatever it quotes, each line behind `prefix`.
+priv fn push_post(
+    feed: leech.model.FeedResult,
+    index: Map<str, u64>,
+    p: leech.model.Post,
+    label: str,
+    prefix: str,
+    depth: u64,
+    mut seen: Set<str>,
+    mut out: std.bytes.Bytes,
+) {
+    let _ = seen.insert(p.id.clone())
+    match p.status {
+        .Tombstone(reason) | .Unavailable(reason) => {
+            push_lines(mut out, prefix, "### Post ${p.id} unavailable: $reason")
+            return
+        },
+        .Available => (),
+    }
+    push_lines(mut out, prefix, post_heading(p, label))
+    push_lines(mut out, prefix, post_url(p))
+    // A repost's own text is a truncated copy of the original, which follows in full.
+    let original_follows: bool = match p.retweeted_id {
+        .Some(id) => index.contains(id),
+        .None => false,
+    }
+    if !p.text.is_empty() && !original_follows {
+        push_lines(mut out, prefix, p.text)
+    }
+    if p.article is .Some(article) {
+        push_article(mut out, prefix, article)
+    }
+    push_media(mut out, prefix, p.media)
+    if p.poll is .Some(poll) {
+        push_poll(mut out, prefix, poll)
+    }
+    if p.card is .Some(card) && p.article is .None {
+        push_card(mut out, prefix, card)
+    }
+    push_links(mut out, prefix, p)
+    let metrics: str = metrics_line(p.metrics)
+    if !metrics.is_empty() {
+        push_lines(mut out, prefix, metrics)
+    }
+    if p.retweeted_id is .Some(id) {
+        push_reference(feed, index, "Reposted", id, prefix, depth, mut seen, mut out)
+    }
+    if p.quoted_id is .Some(id) {
+        push_reference(feed, index, "Quoted", id, prefix, depth, mut seen, mut out)
+    }
+}
+
+/// The posts of `t` that are in the feed, in thread order.
+priv fn thread_members(t: leech.model.ThreadView, index: Map<str, u64>) -> Vec<u64> {
+    let members: Vec<u64> = []
+    for id in t.post_ids {
+        if index.lookup(id) is .Some(at) && !members.contains(at) {
+            members.push(at)
+        }
+    }
+    members
+}
+
+priv fn push_thread(
+    feed: leech.model.FeedResult,
+    index: Map<str, u64>,
+    t: leech.model.ThreadView,
+    members: Vec<u64>,
+    mut seen: Set<str>,
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = members.len()
+    let head: str = "## Thread ${t.root_id} ($n posts"
+    if t.has_more_above { head.push(", earlier posts missing") }
+    if t.has_more_below { head.push(", more below") }
+    head.push(")")
+    push_lines(mut out, "", head)
+    for i in 0..n {
+        let at: u64 = members[i]
+        let label: str = "${i + 1}/$n"
+        out.push_byte('\n')
+        if seen.contains(feed.posts[at].id) {
+            push_lines(mut out, "", "### $label post ${feed.posts[at].id} (shown above)")
+        } else {
+            push_post(feed, index, feed.posts[at], label, "", 0, mut seen, mut out)
+        }
+    }
+}
+
+priv fn push_feed_footer(mut out: std.bytes.Bytes, feed: leech.model.FeedResult) {
+    let m: view leech.model.FeedMeta = feed.meta
+    let line: str = "${feed.item_ids.len()} items"
+    if !m.target.is_empty() { line.push(" · ${m.target}") }
+    if m.source_tiers.len() > 0 {
+        line.push(" · via ${std.text.join(m.source_tiers, "+")}")
+    }
+    line.push(" · api calls ${m.api_calls_used}")
+    if m.partial { line.push(" · partial") }
+    out.push_str("\n---\n")
+    push_lines(mut out, "", line)
+    if m.newest_id is .Some(id) { push_lines(mut out, "", "newest_id: $id") }
+    if m.next_cursor is .Some(c) { push_lines(mut out, "", "next_cursor: $c") }
+    if m.warning is .Some(w) { push_lines(mut out, "", "warning: $w") }
+}
+
+/// Renders `feed` as Markdown: items in feed order, threads stitched together, quotes indented
+/// under the post that quotes them, then a compact metadata footer.
+pub fn format_feed_markdown(feed: leech.model.FeedResult) -> str {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..feed.posts.len() {
+        index.insert(feed.posts[i].id.clone(), i)
+    }
+    // The first multi-post thread each post belongs to.
+    let thread_of: Map<str, u64> = Map.new()
+    for t in 0..feed.threads.len() {
+        let members: Vec<u64> = thread_members(feed.threads[t], index)
+        if members.len() < 2 { continue }
+        for at in members {
+            if !thread_of.contains(feed.posts[at].id) {
+                thread_of.insert(feed.posts[at].id.clone(), t)
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512 + feed.posts.len() * 512)
+    let first: bool = true
+    for id in feed.item_ids {
+        if seen.contains(id) { continue }
+        let .Some(at) = index.lookup(id) else { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        if thread_of.lookup(id) is .Some(t) {
+            push_thread(feed, index, feed.threads[t], thread_members(feed.threads[t], index), mut seen, mut out)
+        } else {
+            push_post(feed, index, feed.posts[at], "", "", 0, mut seen, mut out)
+        }
+    }
+    if first { out.push_str("No posts found.\n") }
+    push_feed_footer(mut out, feed)
+    out.to_str() ?? ""
+}
+
+/// Renders user profiles as Markdown, one block per user.
+pub fn format_user_markdown(users: [leech.model.User]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + users.len() * 256)
+    if users.len() == 0 { out.push_str("No users found.\n") }
+    for i in 0..users.len() {
+        if i > 0 { out.push_byte('\n') }
+        push_user(mut out, users[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_user(mut out: std.bytes.Bytes, u: leech.model.User) {
+    let head: str = "### @${u.handle}"
+    if !u.name.is_empty() { head.push(" (${u.name.replace("\n", " ")})") }
+    if u.verified { head.push(" · verified") }
+    push_lines(mut out, "", head)
+    push_lines(mut out, "", "https://x.com/${u.handle} · id ${u.id}")
+    if !u.bio.is_empty() { push_lines(mut out, "", u.bio) }
+    let line: str = "followers ${u.followers_count} · following ${u.following_count} · posts ${u.posts_count}"
+    if !u.created_at.is_empty() { line.push(" · joined ${u.created_at}") }
+    if u.location is .Some(l) && !l.is_empty() { line.push(" · ${l.replace("\n", " ")}") }
+    if u.website is .Some(w) && !w.is_empty() { line.push(" · $w") }
+    push_lines(mut out, "", line)
+}
+
+/// Renders pool and cache health. Carries counts only, never an account id or credential.
+pub fn format_status_markdown(s: leech.model.PoolStatusView, schedules: [str]) -> str {
+    let out: str = "accounts: ${s.healthy_accounts}/${s.total_accounts} healthy"
+    out.push(" · degraded ${s.degraded_accounts} · challenged ${s.challenged_accounts} · dead ${s.dead_accounts}\n")
+    out.push("cache: ${s.cached_posts} posts · ${s.cached_users} users\n")
+    out.push("registry: ${s.registry_ops} operations\n")
+    if schedules.len() == 0 {
+        out.push("schedules: none\n")
+    } else {
+        out.push("schedules:")
+        for i in 0..schedules.len() {
+            out.push(if i == 0 { " " } else { ", " })
+            out.push(schedules[i])
+        }
+        out.push("\n")
+    }
+    out
+}

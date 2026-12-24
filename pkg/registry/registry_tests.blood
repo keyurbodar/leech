@@ -1,0 +1,218 @@
+/// Tests for `leech.registry`. Stub transports stand in for GitHub and x.com.
+namespace leech.registry
+
+priv const T_GRAPHQL: str = "[{\"n\":1,\"exports\":{\"queryId\":\"idTweets\",\"operationName\":\"UserTweets\",\"operationType\":\"query\",\"metadata\":{\"featureSwitches\":[\"on_a\",\"off_b\",\"unset_c\"],\"fieldToggles\":[\"withArticlePlainText\",\"withOther\"],\"featureSwitch\":{\"on_a\":{\"value\":\"true\"},\"off_b\":{\"value\":\"false\"}}}}},{\"n\":2,\"exports\":{\"queryId\":\"idSearch\",\"operationName\":\"SearchTimeline\",\"operationType\":\"query\",\"metadata\":{\"featureSwitches\":[],\"fieldToggles\":[]}}},{\"n\":3,\"exports\":{\"queryId\":\"idTweets2\",\"operationName\":\"UserTweets\",\"operationType\":\"query\"}},{\"n\":4,\"exports\":{\"queryId\":\"idLike\",\"operationName\":\"FavoriteTweet\",\"operationType\":\"mutation\"}},{\"n\":5,\"exports\":{\"queryId\":\"../evil\",\"operationName\":\"Bad\",\"operationType\":\"query\"}},{\"n\":6}]"
+priv const T_API: str = "{\"graphql\":{},\"header\":{\"user-agent\":\"UA/1\",\"authorization\":\"Bearer PUBLIC\"}}"
+priv const T_PAGE: str = "<script>{\"on_a\":{\"value\":true},\"off_b\":{\"value\":false}}</script><script src=\"https://abs.twimg.com/responsive-web/client-web/main.1a.js\"></script><script src=\"https://evil.example/x.js\"></script>"
+priv const T_HOME: str = "<script src=\"https://abs.twimg.com/x-web/x-web/entry.js\"></script>"
+priv const T_MAIN_JS: str = "e.exports={queryId:\"liveTweets\",operationName:\"UserTweets\",operationType:\"query\",metadata:{featureSwitches:[\"on_a\",\"off_b\"],fieldToggles:[\"withArticleRichContentState\"]}},{queryId:\"liveOther\",operationName:\"Likes\",operationType:\"query\",metadata:{featureSwitches:[],fieldToggles:[]}}"
+priv const T_ENTRY_JS: str = "import(`./assets/c1.js`);import(\"./../up.js\")"
+priv const T_CHUNK_JS: str = "params:{id:`relayId-1`,metadata:{},name:`ListsDiscovery`,operationKind:`query`,text:null}"
+
+priv fn t_respond(status: u16, etag: str, body: str) -> leech.transport.HttpResponse {
+    leech.transport.HttpResponse { status, headers: [header("ETag", etag)], body: body.clone(), latency_ms: 1 }
+}
+
+priv fn t_has_header(req: leech.transport.HttpRequest, name: str, value: str) -> bool {
+    req.headers.any(|h| h.name == name && h.value == value)
+}
+
+// GitHub serves both documents and honours their ETags; x.com serves one page of each kind.
+priv layer WebStub: leech.transport.Transport {
+    fn send(req: leech.transport.HttpRequest) -> leech.transport.HttpResponse fails { leech.transport.TransportError } {
+        if req.url == GRAPHQL_DOC_URL {
+            if t_has_header(req, "If-None-Match", "\"g1\"") { return t_respond(304, "\"g1\"", "") }
+            return t_respond(200, "\"g1\"", T_GRAPHQL)
+        }
+        if req.url == API_DOC_URL {
+            if t_has_header(req, "If-None-Match", "\"a1\"") { return t_respond(304, "\"a1\"", "") }
+            return t_respond(200, "\"a1\"", T_API)
+        }
+        if req.url == JETFUEL_PAGE_URL { return t_respond(200, "", T_PAGE) }
+        if req.url == HOME_PAGE_URL { return t_respond(200, "", T_HOME) }
+        if req.url == "https://abs.twimg.com/responsive-web/client-web/main.1a.js" { return t_respond(200, "", T_MAIN_JS) }
+        if req.url == "https://abs.twimg.com/x-web/x-web/entry.js" { return t_respond(200, "", T_ENTRY_JS) }
+        if req.url == "https://abs.twimg.com/x-web/x-web/assets/c1.js" { return t_respond(200, "", T_CHUNK_JS) }
+        fail leech.transport.TransportError.InvalidUrl { url: req.url.clone() }
+    }
+}
+
+priv layer Offline: leech.transport.Transport {
+    fn send(req: leech.transport.HttpRequest) -> leech.transport.HttpResponse fails { leech.transport.TransportError } {
+        fail leech.transport.TransportError.Timeout { url: req.url.clone() }
+    }
+}
+
+test "GraphQL.json yields sorted, deduplicated operations with safe names" {
+    let ops = parse_graphql_doc(T_GRAPHQL)?
+    assert ops.len() == 3
+    assert ops[0].op_name == "FavoriteTweet"
+    assert ops[0].method == "POST"
+    assert ops[1].op_name == "SearchTimeline"
+    assert ops[1].method == "POST"
+    assert ops[2] == OpSpec {
+        op_name: "UserTweets",
+        query_id: "idTweets",
+        method: "GET",
+        features_json: "{\"on_a\":true,\"off_b\":false,\"unset_c\":false}",
+        field_toggles_json: "{\"withArticlePlainText\":true,\"withOther\":false}",
+    }
+}
+
+test "malformed or empty documents are errors, never an empty catalog" {
+    assert (try parse_graphql_doc("{")) is .Err(.Parse { .. })
+    assert (try parse_graphql_doc("{}")) is .Err(.Parse { .. })
+    assert (try parse_graphql_doc("[]")) is .Err(.Parse { .. })
+    assert (try parse_api_headers("{\"header\":{}}")) is .Err(.Parse { .. })
+}
+
+test "a GitHub sync stores operations and headers, and the next one costs two 304s" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, WebStub } {
+        let store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let r = Registry.new()
+        assert bearer_token(mut store)? is .None
+        assert sync_from_github(mut r, mut store)? == SyncReport { ops_updated: 3, headers_updated: true }
+        assert bearer_token(mut store)? == Option.Some("PUBLIC")
+        assert user_agent(mut store)? == Option.Some("UA/1")
+        assert sync_from_github(mut r, mut store)? == SyncReport { ops_updated: 0, headers_updated: false }
+        assert resolve(mut r, mut store, "UserTweets")?.query_id == "idTweets"
+    }
+}
+
+test "resolve syncs once, then answers offline from memory and from the store" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let r = Registry.new()
+        provide { WebStub } { assert resolve(mut r, mut store, "UserTweets")?.query_id == "idTweets" }
+        provide { Offline } {
+            assert resolve(mut r, mut store, "UserTweets")?.query_id == "idTweets"
+            let restarted = Registry.new()
+            assert resolve(mut restarted, mut store, "SearchTimeline")?.query_id == "idSearch"
+        }
+    }
+}
+
+test "resolve falls through to live scripts for operations GitHub lacks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, WebStub } {
+        let store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let r = Registry.new()
+        assert resolve(mut r, mut store, "ListsDiscovery")?.query_id == "relayId-1"
+        assert (try resolve(mut r, mut store, "NoSuchOp")) is .Err(.UnknownOp { .. })
+    }
+}
+
+test "an empty registry offline reports the network, not an unknown operation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Offline } {
+        let store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let r = Registry.new()
+        assert (try resolve(mut r, mut store, "UserTweets")) is .Err(.Fetch { .. })
+        assert (try resolve(mut r, mut store, "UserTweets")) is .Err(.Fetch { .. })
+    }
+}
+
+test "a live refresh replaces a rotated id in memory and in the store" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, WebStub } {
+        let store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let r = Registry.new()
+        assert resolve(mut r, mut store, "UserTweets")?.query_id == "idTweets"
+        let live = refresh_from_live_x(mut r, mut store, "UserTweets")?
+        assert live.query_id == "liveTweets"
+        assert live.features_json == "{\"on_a\":true,\"off_b\":false}"
+        assert live.field_toggles_json == "{\"withArticleRichContentState\":true}"
+        assert resolve(mut r, mut store, "UserTweets")? == live
+        // Its neighbour in the same bundle was stored on the way.
+        assert resolve(mut r, mut store, "Likes")?.query_id == "liveOther"
+    }
+}
+
+test "script links are followed only under the two client roots" {
+    let base = "https://abs.twimg.com/x-web/x-web/entry.js"
+    assert script_url(base, "./assets/a.js") == Option.Some("https://abs.twimg.com/x-web/x-web/assets/a.js")
+    assert script_url(base, "./../a.js") is .None
+    assert script_url(base, "https://evil.example/a.js") is .None
+    assert script_url(HOME_PAGE_URL, "./a.js") is .None
+    assert script_url(base, "https://abs.twimg.com/responsive-web/client-web/i18n/en.js") is .None
+}
+
+test "truncated bundles never trap" {
+    for js in [T_MAIN_JS, T_CHUNK_JS] {
+        for n in 0u64..=js.len() {
+            let cut: view str = js[0..n]
+            let _ = parse_bundle_ops(cut, [])
+            let _ = parse_relay_ops(cut)
+        }
+    }
+    assert parse_bundle_ops(T_MAIN_JS, []).len() == 2
+    assert parse_relay_ops(T_CHUNK_JS).len() == 1
+}
+
+test "GET URLs carry encoded parameters and compact away false switches" {
+    let spec = OpSpec {
+        op_name: "UserTweets",
+        query_id: "q",
+        method: "GET",
+        features_json: "{\"a\":true,\"b\":false}",
+        field_toggles_json: "{\"c\":false}",
+    }
+    assert build_graphql_url(spec, "{\"x\":1}", true) == "https://x.com/i/api/graphql/q/UserTweets?variables=%7B%22x%22%3A1%7D&features=%7B%22a%22%3Atrue%7D"
+    let full = build_graphql_url(spec, "{}", false)
+    assert full.contains("%22b%22%3Afalse")
+    assert full.contains("&fieldToggles=")
+}
+
+test "search and follower lists are POST with a JSON body" {
+    for name in ["SearchTimeline", "Followers", "Following"] {
+        let spec = OpSpec { op_name: name.clone(), query_id: "q", method: "GET", features_json: "{\"a\":false}", field_toggles_json: "{}" }
+        assert request_method(spec) == "POST"
+        assert build_graphql_url(spec, "{}", true) == "https://x.com/i/api/graphql/q/$name"
+        assert build_graphql_body(spec, "{\"x\":1}") == "{\"variables\":{\"x\":1},\"features\":{\"a\":false},\"queryId\":\"q\"}"
+    }
+}
+
+test "stripping leaves non-boolean values and non-objects alone" {
+    assert strip_false_flags("{\"a\":0,\"b\":\"false\",\"c\":{\"d\":false},\"e\":false}") == "{\"a\":0,\"b\":\"false\",\"c\":{\"d\":false}}"
+    assert strip_false_flags("[false]") == "[false]"
+    assert strip_false_flags("nope") == "nope"
+    assert strip_false_flags("{}") == "{}"
+}
+
+test "property: compacting keeps exactly the true switches, in order, and is idempotent" {
+    verify.property(name: "compact_features", seed: 7301, trials: 200) { mut t =>
+        let all: str = "{"
+        let on: str = "{"
+        for i in 0u64..t.pick(30) {
+            let value = t.bool()
+            push_flag(mut all, "switch_$i", value)
+            if value { push_flag(mut on, "switch_$i", true) }
+        }
+        all.push("}")
+        on.push("}")
+        let stripped = strip_false_flags(all)
+        stripped == on && strip_false_flags(stripped) == stripped
+    }
+}
+
+test "property: script parsers accept any text" {
+    verify.property(name: "script_parsers_total", seed: 7302, trials: 200) { mut t =>
+        let js: str = ""
+        for _ in 0u64..t.pick(8) {
+            js.push(match t.pick(6) {
+                0 => "queryId:\"a\"",
+                1 => ",operationName:\"B\"",
+                2 => ",operationType:'query'",
+                3 => ",metadata:{featureSwitches:[\"x\",",
+                4 => "params:{id:`r`,name:`N`",
+                _ => ",operationKind:`query`",
+            })
+            js.push(std.draw.utf8_str(mut t, 6))
+        }
+        let ops = parse_bundle_ops(js, [])
+        ops.append_move(parse_relay_ops(js))
+        ops.all(|o| is_token(o.op_name) && is_token(o.query_id))
+    }
+}

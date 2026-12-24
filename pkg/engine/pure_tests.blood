@@ -1,0 +1,124 @@
+/// Unit tests for the pure helpers: dedup, thread stitching, quote planning and multiplexing.
+namespace leech.engine
+
+test "dedup keeps first-seen order and carries the pin over from either copy" {
+    let pinned = fixture_post("10")
+    pinned.is_pinned = true
+    let out = dedup_feed([pinned, fixture_post("30"), fixture_post("10")], fixture_key())
+    assert out.len() == 2
+    assert out[0].id == "10" && out[0].is_pinned
+    assert out[1].id == "30" && !out[1].is_pinned
+
+    let late = fixture_post("30")
+    late.is_pinned = true
+    let swapped = dedup_feed([fixture_post("30"), late], fixture_key())
+    assert swapped.len() == 1 && swapped[0].is_pinned
+}
+
+test "dedup prefers an available copy over a tombstone" {
+    let gone = fixture_post("10")
+    gone.status = .Tombstone { reason: "deleted" }
+    gone.text = ""
+    let out = dedup_feed([gone, fixture_post("10")], fixture_key())
+    assert out.len() == 1 && out[0].text == "post 10"
+}
+
+test "dedup keeps the most recently fetched user" {
+    let out = dedup_users([fixture_user("1", "old", 1), fixture_user("1", "new", 2), fixture_user("2", "b", 1)], fixture_key())
+    assert out.len() == 2 && out[0].handle == "new" && out[1].handle == "b"
+}
+
+test "snowflake ids compare by value, not by text" {
+    assert id_is_newer("1000", "999")
+    assert !id_is_newer("999", "1000")
+    assert !id_is_newer("5", "5")
+    assert id_is_newer("1999999999999999999", "1999999999999999998")
+}
+
+test "a self-thread stitches in reading order from a newest-first feed" {
+    let feed = [
+        fixture_self_reply("30", "20", "10"),
+        fixture_self_reply("20", "10", "10"),
+        fixture_post("15"),
+        fixture_post("10"),
+    ]
+    let threads = stitch_self_threads(feed, fixture_key())
+    assert threads.len() == 1
+    assert threads[0].root_id == "10"
+    assert threads[0].post_ids == ["10", "20", "30"]
+    assert !threads[0].has_more_above
+}
+
+test "a reply to someone else is not a self-thread" {
+    let reply = fixture_self_reply("20", "10", "10")
+    reply.in_reply_to_user_id = .Some("b2")
+    assert stitch_self_threads([reply, fixture_post("10")], fixture_key()).is_empty()
+}
+
+test "a thread with its root missing is reported for hydration" {
+    let threads = stitch_self_threads([fixture_self_reply("30", "20", "10")], fixture_key())
+    assert threads.len() == 1 && threads[0].has_more_above
+    assert incomplete_threads(threads, 5) == ["30"]
+    assert incomplete_threads(threads, 0).is_empty()
+}
+
+test "a focal thread anchors on the conversation when a parent is deleted" {
+    let posts = [fixture_self_reply("30", "20", "10"), fixture_self_reply("40", "30", "10")]
+    let .Some(view_of_thread) = stitch_focal_thread("40", posts, fixture_key()) else {
+        std.test.fail_msg("no thread")
+        return
+    }
+    assert view_of_thread.root_id == "10"
+    assert view_of_thread.post_ids == ["30", "40"]
+    assert view_of_thread.has_more_above
+}
+
+test "a focal post on a fork keeps its own branch" {
+    let posts = [
+        fixture_post("10"),
+        fixture_self_reply("20", "10", "10"),
+        fixture_self_reply("30", "10", "10"),
+        fixture_self_reply("40", "30", "10"),
+    ]
+    let .Some(fork) = stitch_focal_thread("30", posts, fixture_key()) else {
+        std.test.fail_msg("no thread")
+        return
+    }
+    assert fork.post_ids == ["10", "30", "40"]
+}
+
+test "malformed reply cycles end" {
+    let posts = [fixture_self_reply("20", "10", "10"), fixture_self_reply("10", "20", "10")]
+    assert stitch_self_threads(posts, fixture_key()).len() <= 2
+}
+
+test "quote planning stops on A quotes B quotes A" {
+    let index = PostIndex.of_posts([fixture_quote("1", "2"), fixture_quote("2", "1")], fixture_key())
+    let plan = QuotePlanner.new(["1"], 3, fixture_key())
+    assert plan.next_level(index).is_empty()
+    assert plan.next_level(index).is_empty()
+    assert plan.is_done()
+    assert plan.truncated(index).is_empty()
+}
+
+test "a four-deep quote chain is cut and marked at depth three" {
+    let index = PostIndex.of_posts([fixture_quote("1", "2")], fixture_key())
+    let plan = QuotePlanner.new(["1"], 9, fixture_key())
+    assert plan.next_level(index) == ["2"]
+    index.add("2", .Some("3"))
+    assert plan.next_level(index) == ["3"]
+    index.add("3", .Some("4"))
+    assert plan.next_level(index) == ["4"]
+    index.add("4", .Some("5"))
+    assert plan.is_done() && plan.depth() == 3
+    assert plan.next_level(index).is_empty()
+    assert plan.truncated(index) == ["4"]
+}
+
+test "multiplex queries carry the watermark and drop bad handles" {
+    let out = pack_search_multiplex_queries(["@Karpathy", "sama", "karpathy", "bad handle", ""], .Some("123"), fixture_key())
+    assert out == ["(from:karpathy OR from:sama) since_id:123"]
+    let hostile = pack_search_multiplex_queries(["sama"], .Some("1) OR (from:x"), fixture_key())
+    assert hostile == ["(from:sama)"]
+    assert pack_search_multiplex_queries([], .None, fixture_key()).is_empty()
+}

@@ -1,0 +1,226 @@
+/// The engine end to end over a scripted transport and an in-memory store.
+namespace leech.engine
+
+priv fn account(id: str) -> leech.model.CookieAccount {
+    leech.model.CookieAccount { id: id.clone(), auth_token: "token-$id", ct0: "csrf$id", tasks: [], labels: [] }
+}
+
+/// An engine whose registry already knows the operations these tests use, so nothing but the
+/// reads themselves reaches the transport.
+priv fn test_engine(order: Vec<str>, accounts: Vec<leech.model.CookieAccount>) -> Engine
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { EngineError, leech.store.StoreError }
+{
+    let cfg: leech.config_store.LeechConfig = leech.config_store.default_config()
+    cfg.fallback.order = order.clone()
+    let e: Engine = Engine.new(cfg, accounts, leech.store.open_memory()?, .None)?
+    let ops: Vec<leech.store.RegistryEntry> = []
+    for name in ["TweetResultsByRestIds", "UsersByScreenNames", "UserTweets", "TweetDetail"] {
+        ops.push(leech.store.RegistryEntry {
+            op_name: name.clone(),
+            query_id: "q$name",
+            method: "GET",
+            features_json: "{}",
+            field_toggles_json: "{}",
+            etag: "",
+            fetched_at_ns: 0,
+        })
+    }
+    let seeded = try {
+        leech.store.upsert_registry_entries(mut e.store, ops)?
+        leech.store.set_kv(mut e.store, "registry.checked_at_ns", "0")?
+    }
+    if seeded is .Err(err) {
+        Engine.close(move e)
+        fail err.clone()
+    }
+    e
+}
+
+priv fn json_user(id: str, handle: str) -> str {
+    let out: str = r#"{"__typename":"User","rest_id":""#
+    out.push(id)
+    out.push(r#"","legacy":{"screen_name":""#)
+    out.push(handle)
+    out.push(r#"","name":"N","description":"","followers_count":1,"friends_count":1,"statuses_count":1,"created_at":"Wed Oct 10 20:19:24 +0000 2018"}}"#)
+    out
+}
+
+/// A post by `alice` (id 42). `extra` holds more `legacy` members, each after a comma.
+priv fn json_post(id: str, extra: str) -> str {
+    let out: str = r#"{"__typename":"Tweet","rest_id":""#
+    out.push(id)
+    out.push(r#"","core":{"user_results":{"result":"#)
+    out.push(json_user("42", "alice"))
+    out.push(r#"}},"legacy":{"created_at":"Wed Oct 10 20:19:24 +0000 2018","conversation_id_str":""#)
+    out.push(id)
+    out.push(r#"","full_text":"post "#)
+    out.push(id)
+    out.push(r#"","lang":"en","user_id_str":"42""#)
+    out.push(extra)
+    out.push("}}")
+    out
+}
+
+priv fn json_batch(posts: Vec<str>) -> str {
+    let out: str = r#"{"data":{"tweetResult":["#
+    for i in 0..posts.len() {
+        if i > 0 { out.push(",") }
+        out.push(r#"{"result":"#)
+        out.push(posts[i])
+        out.push("}")
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn json_page(posts: Vec<(str, str)>, bottom: str) -> str {
+    let out: str = r#"{"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":["#
+    for p in posts {
+        out.push(r#"{"entryId":"tweet-"#)
+        out.push(p.0)
+        out.push(r#"","content":{"itemContent":{"tweet_results":{"result":"#)
+        out.push(p.1)
+        out.push("}}}},")
+    }
+    out.push(r#"{"entryId":"cursor-bottom","content":{"cursorType":"Bottom","value":""#)
+    out.push(bottom)
+    out.push(r#""}}]}]}}}}}}"#)
+    out
+}
+
+priv fn ok(url: str, body: str) -> leech.transport.StubRoute {
+    leech.transport.StubRoute.respond(url, 200, [], body)
+}
+
+priv fn sent_to(part: str) -> u64 needs { leech.transport.StubTransportCtrl } {
+    let n: u64 = 0
+    for r in leech.transport.StubTransportCtrl.requests() {
+        if r.url.contains(part) { n += 1 }
+    }
+    n
+}
+
+priv fn joined(ids: Vec<str>) -> str { std.text.join(ids, ",") }
+
+test "a post comes from FxTwitter once and from the cache after that" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok("/2/status/100", r#"{"code":200,"status":{"type":"status","id":"100","text":"hi","author":{"id":"42","screen_name":"alice","name":"Alice"}}}"#),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "fxtwitter"], [])?
+        defer Engine.close(move e)
+        let first = get_posts_by_ids(mut e, ["https://x.com/alice/status/100"], EngineOptions.defaults())?
+        assert joined(first.item_ids) == "100" && first.meta.api_calls_used == 1
+        assert first.meta.source_tiers == ["fxtwitter"] && !first.meta.partial
+        let again = get_posts_by_ids(mut e, ["100"], EngineOptions.defaults())?
+        assert again.meta.api_calls_used == 0 && again.meta.cache_hits == 1
+        assert leech.transport.StubTransportCtrl.requests().len() == 1
+    }
+}
+
+test "a rate-limited cookie is replaced by another one" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        leech.transport.StubRoute.respond("TweetResultsByRestIds", 429, [], "{}"),
+        ok("TweetResultsByRestIds", json_batch([json_post("100", ""), json_post("101", "")])),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "pool"], [account("a"), account("b")])?
+        defer Engine.close(move e)
+        let feed = get_posts_by_ids(mut e, ["100", "101"], EngineOptions.defaults())?
+        assert joined(feed.item_ids) == "100,101" && feed.meta.api_calls_used == 2
+        let cookies: Vec<str> = []
+        for r in leech.transport.StubTransportCtrl.requests() {
+            if leech.transport.header_get(r.headers, "cookie") is .Some(c) { cookies.push(c.clone()) }
+        }
+        assert cookies.len() == 2 && cookies[0] != cookies[1]
+    }
+}
+
+test "quotes are fetched level by level and stop at the cap" {
+    // 100 quotes 99, which quotes 98, and so on; the cap is two levels here.
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok("TweetResultsByRestIds", json_batch([json_post("100", r#","quoted_status_id_str":"99""#)])),
+        ok("TweetResultsByRestIds", json_batch([json_post("99", r#","quoted_status_id_str":"98""#)])),
+        ok("TweetResultsByRestIds", json_batch([json_post("98", r#","quoted_status_id_str":"97""#)])),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "pool"], [account("a")])?
+        defer Engine.close(move e)
+        let opts = EngineOptions.defaults()
+        opts.max_quote_depth = Option.Some(2)
+        let feed = get_posts_by_ids(mut e, ["100"], opts)?
+        assert feed.posts.len() == 3 && feed.meta.api_calls_used == 3
+        for p in feed.posts { assert p.quote_truncated_at_max_depth == (p.id == "98") }
+    }
+}
+
+test "a budget of zero requests fails instead of calling X" {
+    let routes: Vec<leech.transport.StubRoute> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "fxtwitter"], [])?
+        defer Engine.close(move e)
+        let opts = EngineOptions.defaults()
+        opts.budget = Option.Some(0)
+        let result = try get_posts_by_ids(mut e, ["100"], opts)
+        assert result is .Err(.Unavailable { .. })
+        assert leech.transport.StubTransportCtrl.requests().len() == 0
+    }
+}
+
+test "a feed is resumed from its snapshot and a cursor continues it without new requests" {
+    let users: str = r#"{"data":{"users":[{"result":"#
+    users.push(json_user("42", "alice"))
+    users.push("}]}}")
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok("UsersByScreenNames", users),
+        ok("UserTweets", json_page([("105", json_post("105", "")), ("104", json_post("104", "")), ("103", json_post("103", ""))], "c1")),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "pool"], [account("a")])?
+        defer Engine.close(move e)
+        let opts = EngineOptions.defaults()
+        opts.limit = 2
+        let top = get_feed(mut e, ["@Alice"], opts)?
+        assert joined(top.item_ids) == "105,104" && top.meta.next_cursor == .Some("cache|104")
+        opts.limit = 1
+        opts.cursor = top.meta.next_cursor.clone()
+        let rest = get_feed(mut e, ["@alice"], opts)?
+        assert joined(rest.item_ids) == "103" && rest.meta.api_calls_used == 0
+        assert sent_to("UserTweets") == 1
+        assert feed_watermark(mut e, "@alice")? == .Some("105")
+    }
+}
+
+test "a thread is stitched from the conversation" {
+    let reply: str = r#","in_reply_to_status_id_str":"100","in_reply_to_user_id_str":"42""#
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok("TweetDetail", json_page([("100", json_post("100", "")), ("101", json_post("101", reply))], "end")),
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache", "pool"], [account("a")])?
+        defer Engine.close(move e)
+        let view = get_thread(mut e, "101", false, EngineOptions.defaults())?
+        assert joined(view.item_ids) == "100,101"
+        assert view.threads.len() == 1 && view.threads[0].root_id == "100"
+    }
+}
+
+test "cached posts are searchable without requests" {
+    let routes: Vec<leech.transport.StubRoute> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, leech.transport.StubTransport(move routes) } {
+        let e = test_engine(["cache"], [])?
+        defer Engine.close(move e)
+        leech.store.upsert_posts_batch(mut e.store, [fixture_post("7")])?
+        let hits = query_cache(mut e, "post", 10)?
+        assert joined(hits.item_ids) == "7" && hits.meta.api_calls_used == 0
+        assert pool_status(mut e)?.cached_posts == 1
+    }
+}
+
+test "page cursors keep the tier that issued them" {
+    let c = page_cursor_decode("ios|abc")?
+    assert c.tier == "ios" && c.value == "abc" && page_cursor_encode(c) == "ios|abc"
+    assert page_cursor_decode("DAAB")?.tier == "web"
+    assert (try page_cursor_decode("nope|x")) is .Err(_)
+}

@@ -1,0 +1,152 @@
+/// Fetches the signing material from X's public pages. No cookie is ever sent.
+namespace leech.txid
+
+/// The page read for signing material.
+pub const BOOTSTRAP_URL: str = "https://x.com/i/jf/"
+
+priv const FETCH_TIMEOUT_MS: u64 = 15_000
+/// Redirects and migration steps followed before giving up.
+priv const MAX_HOPS: u64 = 5
+/// Modules of the Vite entry searched for the signing chunk.
+priv const MAX_MODULES: u64 = 12
+/// X serves the full page only to a browser it recognises.
+priv const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+priv fn header(name: str, value: str) -> leech.transport.Header {
+    leech.transport.Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn exchange(method: str, url: str, body: Option<str>) -> leech.transport.HttpResponse needs { leech.transport.Transport } fails { TxIdError } {
+    let headers: Vec<leech.transport.Header> = [
+        header("User-Agent", USER_AGENT),
+        header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
+        header("Accept-Language", "en-US,en;q=0.9"),
+    ]
+    if body.is_some() {
+        headers.push(header("Content-Type", "application/x-www-form-urlencoded"))
+        headers.push(header("Origin", "https://x.com"))
+    }
+    try {
+        leech.transport.Transport.send(leech.transport.HttpRequest {
+            method: method.clone(),
+            url: url.clone(),
+            headers,
+            body: body.clone(),
+            timeout_ms: FETCH_TIMEOUT_MS,
+        })?
+    } catch {
+        err => fail TxIdError.Fetch { url: url.clone(), message: "$err" },
+    }
+}
+
+priv fn fetch_script(url: str) -> str needs { leech.transport.Transport } fails { TxIdError } {
+    let resp: leech.transport.HttpResponse = exchange("GET", url, .None)?
+    if resp.status != 200 {
+        fail TxIdError.Fetch { url: url.clone(), message: "HTTP ${resp.status}" }
+    }
+    let leech.transport.HttpResponse { body, .. } = move resp
+    body
+}
+
+/// The first page carrying the site key, following redirects and the twitter.com migration steps.
+priv fn fetch_page() -> str needs { leech.transport.Transport } fails { TxIdError } {
+    let method: str = "GET"
+    let url: str = BOOTSTRAP_URL
+    let form_body: Option<str> = .None
+    for _ in 0..MAX_HOPS {
+        let resp: leech.transport.HttpResponse = exchange(method, url, form_body)?
+        method = "GET"
+        form_body = .None
+        if resp.status >= 300 && resp.status < 400 {
+            let target: str = leech.transport.header_get(resp.headers, "location") ?? ""
+            if target.starts_with("/") && !target.starts_with("//") {
+                target = "https://x.com$target"
+            }
+            if !is_x_url(target) {
+                fail TxIdError.Fetch { url: url.clone(), message: "redirected away from X" }
+            }
+            url = target
+            continue
+        }
+        if resp.status != 200 {
+            fail TxIdError.Fetch { url: url.clone(), message: "HTTP ${resp.status}" }
+        }
+        if verification_key(resp.body).is_some() {
+            let leech.transport.HttpResponse { body, .. } = move resp
+            return body
+        }
+        if migrate_url(resp.body) is .Some(next) {
+            url = next
+            continue
+        }
+        let .Some(form) = migrate_form(resp.body) else {
+            fail TxIdError.Layout { message: "the page has no site verification key" }
+        }
+        let MigrateForm { action, is_get, body } = move form
+        if is_get {
+            url = "${action}?${body}"
+        } else {
+            url = action
+            method = "POST"
+            form_body = .Some(body)
+        }
+    }
+    fail TxIdError.Fetch { url: BOOTSTRAP_URL, message: "too many redirects" }
+}
+
+/// The script holding the key positions, as `(url, source)`.
+priv fn fetch_signing_script(html: str) -> (str, str) needs { leech.transport.Transport } fails { TxIdError } {
+    if ondemand_url(html) is .Some(url) {
+        let js: str = fetch_script(url)?
+        return (url, js)
+    }
+    let .Some(entry_url) = vite_entry_url(html) else {
+        fail TxIdError.Layout { message: "the page names no signing script" }
+    }
+    let entry: str = fetch_script(entry_url)?
+    let assets: str = "${directory(entry_url)}assets/"
+    let chunk: Option<str> = signing_chunk(entry)
+    let seen: u64 = 0
+    for name in static_imports(entry) {
+        if chunk.is_some() || seen >= MAX_MODULES { break }
+        seen += 1
+        chunk = signing_chunk(fetch_script("${assets}${name}")?)
+    }
+    let .Some(found) = chunk else {
+        fail TxIdError.Layout { message: "no module of the entry script loads the signing chunk" }
+    }
+    let url: str = "${assets}${found}"
+    let js: str = fetch_script(url)?
+    (url, js)
+}
+
+/// Fetches fresh material and replaces what `g` holds. On failure `g` keeps what it had.
+pub fn bootstrap(mut g: TxIdGenerator, now_sec: i64) needs { leech.transport.Transport } fails { TxIdError } {
+    let html: str = fetch_page()?
+    let .Some(key) = verification_key(html) else {
+        fail TxIdError.Layout { message: "the page has no site verification key" }
+    }
+    let bytes: Vec<u8> = decode_key(key)?
+    let which: u64 = (bytes[5] % 4).to_u64()
+    let .Some(d) = animation_path(html, which) else {
+        fail TxIdError.Layout { message: "the page has no loading animation $which" }
+    }
+    let (asset_url, js) = fetch_signing_script(html)?
+    let animation: str = animation_key(bytes, d, key_indices(js))?
+    install(mut g, TxIdState { created_at: now_sec, key, animation_key: animation, asset_url })?
+}
+
+/// Makes sure `g` can sign: fetches material when it is missing or stale. While a refresh keeps
+/// failing, stale material stays in use and attempts are [[RETRY_AFTER_SEC]] apart.
+pub fn ensure_ready(mut g: TxIdGenerator, now_sec: i64) needs { leech.transport.Transport } fails { TxIdError } {
+    if !g.is_stale(now_sec) { return }
+    if now_sec < g.retry_at {
+        if g.is_ready() { return }
+        fail TxIdError.NotBootstrapped
+    }
+    let outcome: Result<(), TxIdError> = try bootstrap(mut g, now_sec)
+    if outcome is .Err(error) {
+        g.retry_at = now_sec + RETRY_AFTER_SEC
+        if !g.is_ready() { fail error.clone() }
+    }
+}

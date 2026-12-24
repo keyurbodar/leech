@@ -1,0 +1,100 @@
+/// The posts and users gathered from one response, unique by id.
+namespace leech.parser
+
+priv struct EntityGraph {
+    pub posts: Vec<leech.model.Post>
+    pub post_at: Map<str, u64>
+    pub users: Vec<leech.model.User>
+    pub user_at: Map<str, u64>
+}
+
+priv fn new_graph() -> EntityGraph {
+    EntityGraph { posts: [], post_at: Map.new<str, u64>(), users: [], user_at: Map.new<str, u64>() }
+}
+
+/// How much a copy of a post tells: a readable post beats a stub, then a full article beats a
+/// preview, then a post whose quotes are all present beats a cut-off one.
+priv fn post_detail(p: leech.model.Post) -> u64 {
+    let readable: u64 = if p.status is .Available { 4 } else { 0 }
+    let full: u64 = if p.article is .Some(a) && a.is_full_content { 2 } else { 0 }
+    let whole: u64 = if p.quote_truncated_at_max_depth { 0 } else { 1 }
+    readable + full + whole
+}
+
+/// Adds `p`, or merges it into the copy already held: the more detailed one stays, and a pin on
+/// either one is kept.
+priv fn add_post(mut g: EntityGraph, move p: leech.model.Post) {
+    if g.post_at.get_cloned_str(p.id) is .Some(at) {
+        if at >= g.posts.len() { return }
+        let pinned: bool = g.posts[at].is_pinned || p.is_pinned
+        if post_detail(p) > post_detail(g.posts[at]) { g.posts[at] = move p }
+        g.posts[at].is_pinned = pinned
+        return
+    }
+    let at: u64 = g.posts.len()
+    g.post_at.insert(p.id.clone(), at)
+    g.posts.push(move p)
+}
+
+/// Adds `u` unless it is known; a copy with a handle replaces one without.
+priv fn add_user(mut g: EntityGraph, move u: leech.model.User) {
+    if g.user_at.get_cloned_str(u.id) is .Some(at) {
+        if at < g.users.len() && g.users[at].handle.is_empty() { g.users[at] = move u }
+        return
+    }
+    let at: u64 = g.users.len()
+    g.user_at.insert(u.id.clone(), at)
+    g.users.push(move u)
+}
+
+priv fn mark_pinned(mut g: EntityGraph, id: str) {
+    let .Some(at) = g.post_at.get_cloned_str(id) else { return }
+    if at < g.posts.len() { g.posts[at].is_pinned = true }
+}
+
+/// The parts of a post that identify it when nothing else is known.
+priv fn stub_post(id: str, move status: leech.model.PostStatus, source_tier: str, now_ns: i64) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "",
+        author_handle: "",
+        author_name: "",
+        text: "",
+        created_at: "",
+        created_at_epoch: post_epoch("", id),
+        lang: .None,
+        conversation_id: "",
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: move status,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: source_tier.clone(),
+        fetched_at_ns: now_ns,
+    }
+}
+
+/// Splits the post `focal` from the rest of the graph.
+priv fn split_focal(
+    move g: EntityGraph, focal: Option<str>,
+) -> (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) {
+    let EntityGraph { posts, users, .. } = move g
+    let want: str = match focal { .Some(id) => id.clone(), .None => "" }
+    let first: Option<leech.model.Post> = .None
+    let rest: Vec<leech.model.Post> = []
+    for p in move posts {
+        if focal.is_some() && p.id == want { first = .Some(move p) } else { rest.push(move p) }
+    }
+    (first, rest, users)
+}

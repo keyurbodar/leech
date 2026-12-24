@@ -1,0 +1,43 @@
+/// Benchmarks for the pure parsing and rendering paths of `leech.config_store`.
+namespace leech.config_store
+
+priv fn sample_accounts(n: u64) -> Vec<leech.model.CookieAccount> {
+    let out: Vec<leech.model.CookieAccount> = []
+    for i in 0u64..n {
+        out.push(leech.model.CookieAccount {
+            id: "account$i",
+            auth_token: "0123456789abcdef0123456789abcdef01234567",
+            ct0: "0123456789abcdef0123456789abcdef",
+            tasks: ["read", "bulk"],
+            labels: ["bench"],
+        })
+    }
+    out
+}
+
+pub fn bench_parse_config(mut b: std.perf.Bencher) -> u64 {
+    let text = render_config(default_config())
+    let ok: u64 = 0
+    while b.step() {
+        if (try parse_config(text, "bench")) is .Ok(c) { ok = c.fallback.order.len() }
+    }
+    assert ok == 4
+    ok
+}
+
+pub fn bench_render_config(mut b: std.perf.Bencher) -> u64 {
+    let cfg = default_config()
+    let n: u64 = 0
+    while b.step() { n = render_config(cfg).len() }
+    n
+}
+
+pub fn bench_parse_16_cookies(mut b: std.perf.Bencher) -> u64 {
+    let text = render_cookies(sample_accounts(16))
+    let n: u64 = 0
+    while b.step() {
+        if (try parse_cookies(text, "bench")) is .Ok(accounts) { n = accounts.len() }
+    }
+    assert n == 16
+    n
+}

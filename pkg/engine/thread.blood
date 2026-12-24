@@ -1,0 +1,180 @@
+/// Whole threads around one post.
+namespace leech.engine
+
+/// Conversation pages one thread may take.
+priv const MAX_THREAD_PAGES: u64 = 8
+/// Missing ancestors fetched one by one before the climb stops.
+priv const MAX_CLIMB: u64 = 20
+
+/// One page of the conversation around `id`.
+priv fn conversation_call(e: Engine, id: str, cursor: Option<PageCursor>) -> Call {
+    let fx: FxCall = FxCall.Thread { id: id.clone() }
+    Call {
+        steps: keep_cursor_tier(plan_steps(e.cfg.fallback, .None, conversation_ops(id, cursor), Option.Some(fx)), cursor),
+        lane: .Read,
+        account: .None,
+    }
+}
+
+priv fn parse_conversation(r: Reply, now: i64) -> leech.parser.ParsedTimeline fails { leech.parser.ParseError } {
+    if r.tier != "fxtwitter" { return leech.parser.parse_timeline(r.body, r.tier, now)? }
+    let (posts, users) = leech.parser.parse_fxtwitter_thread(r.body, now)?
+    let item_ids: Vec<str> = []
+    for p in posts { item_ids.push(p.id.clone()) }
+    leech.parser.ParsedTimeline {
+        item_ids,
+        posts,
+        users,
+        top_cursor: .None,
+        bottom_cursor: .None,
+        show_more_cursors: [],
+        pinned_id: .None,
+    }
+}
+
+/// Fetches the thread `post_id` belongs to: its author's posts up to the root and down to the
+/// last one, plus everyone's replies with `include_replies`. `opts.limit` caps the replies, never
+/// the thread itself. Where a deleted post breaks the chain, the thread is anchored on its
+/// conversation id and `has_more_above` is set.
+pub fn get_thread(mut e: Engine, post_id: str, include_replies: bool, opts: EngineOptions) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let .PostId { id } = leech.parser.parse_target(post_id) else { fail EngineError.BadTarget { target: post_id.clone() } }
+    let now: i64 = now_ns()
+    let g: Gather = gather_new(opts.budget, now)
+    let kind: str = if include_replies { "replies" } else { "self" }
+    let label: str = "thread:$kind:$id"
+    let first: Option<PageCursor> = match opts.cursor {
+        .Some(c) => Option.Some(page_cursor_decode(c)?),
+        .None => .None,
+    }
+    let listed: Vec<str> = []
+    let more: Vec<PageCursor> = []
+    let from_cache: bool = false
+    if !opts.fresh && first is .None {
+        if load_snapshot(mut e, label)? is .Some(snap) {
+            let ttl_ns: i64 = std.i64.saturating_mul(e.cfg.cache.recent_post_ttl_sec.to_i64(), NS_PER_SEC)
+            if std.i64.saturating_sub(now, snap.at_ns) <= ttl_ns {
+                from_cache = take_cached_posts(mut e, mut g, snap.item_ids, true)?.is_empty()
+                if from_cache {
+                    listed = snap.item_ids.clone()
+                    if saved_cursor(snap.next_cursor) is .Some(c) { more.push(c.clone()) }
+                }
+            }
+        }
+    }
+    if !from_cache {
+        more = read_conversation(mut e, mut g, id, first, include_replies, opts.limit, mut listed)?
+        climb_to_root(mut e, mut g, id)?
+    }
+    let posts: Vec<leech.model.Post> = dedup_feed(g.posts.clone(), e.key)
+    let .Some(thread) = stitch_focal_thread(id, posts, e.key) else {
+        fail EngineError.Unavailable { what: "post $id", message: tally_problem(g.tally, "no such post") }
+    }
+    if !more.is_empty() { thread.has_more_below = true }
+    let items: Vec<str> = thread.post_ids.clone()
+    if include_replies {
+        let replies: u64 = 0
+        for other in listed {
+            if replies >= opts.limit { break }
+            if items.contains(other) { continue }
+            items.push(other.clone())
+            replies += 1
+        }
+    }
+    complete_graph(mut e, mut g, items, quote_depth(e, opts))?
+    let next_cursor: Option<str> = if more.is_empty() { .None } else { Option.Some(page_cursor_encode(more[0])) }
+    if !from_cache && first is .None && g.tally.warnings.is_empty() {
+        save_snapshot(mut e, label, Snapshot { at_ns: now, item_ids: items.clone(), next_cursor: next_cursor.clone() })?
+    }
+    finish_feed(e.key, move g, "thread:$id", items, [thread], next_cursor)
+}
+
+/// Reads conversation pages until the author's thread stops growing, or with `include_replies`
+/// until `limit` replies are listed. Returns the cursors not followed.
+priv fn read_conversation(
+    mut e: Engine,
+    mut g: Gather,
+    id: str,
+    first: Option<PageCursor>,
+    include_replies: bool,
+    limit: u64,
+    mut listed: Vec<str>,
+) -> Vec<PageCursor>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let queue: Vec<PageCursor> = []
+    let cursor: Option<PageCursor> = first.clone()
+    let length: u64 = 0
+    for page_no in 0..MAX_THREAD_PAGES {
+        let replies: Vec<Result<Reply, str>> = dispatch(mut e, mut g.tally, [conversation_call(e, id, cursor)])?
+        let parsed: Result<(str, leech.parser.ParsedTimeline), str> = match replies[0] {
+            .Err(why) => Result.Err(why.clone()),
+            .Ok(r) => match (try parse_conversation(r, now_ns())) {
+                .Ok(page) => Result.Ok((r.tier.clone(), page)),
+                .Err(err) => Result.Err("${r.tier}: $err"),
+            },
+        }
+        match move parsed {
+            .Err(why) => {
+                tally_warn(mut g.tally, "the conversation could not be read in full ($why)")
+                // The post itself may still be had by id.
+                if page_no == 0 { fetch_posts(mut e, mut g, [id.clone()], false)? }
+                break
+            }
+            .Ok((tier, page)) => {
+                let leech.parser.ParsedTimeline { item_ids, posts, users, bottom_cursor, show_more_cursors, .. } = move page
+                gather_add(mut g, move posts, move users)
+                let before: u64 = listed.len()
+                for item in item_ids {
+                    if !listed.contains(item) { listed.push(item.clone()) }
+                }
+                // "Show more" entries sit inside threads, so they come before the next page.
+                for c in show_more_cursors { queue.push(PageCursor { tier: tier.clone(), value: c.clone() }) }
+                if bottom_cursor is .Some(c) && listed.len() > before { queue.push(PageCursor { tier, value: c.clone() }) }
+                let now_long: u64 = match stitch_focal_thread(id, dedup_feed(g.posts.clone(), e.key), e.key) {
+                    .Some(t) => t.post_ids.len(),
+                    .None => 0,
+                }
+                let grew: bool = now_long > length
+                length = now_long
+                if include_replies {
+                    if listed.len() >= std.u64.saturating_add(length, limit) { break }
+                } else if !grew {
+                    // Pages past the author's last post hold only other people's replies.
+                    queue.clear()
+                    break
+                }
+            }
+        }
+        match queue.try_remove(0) {
+            .Some(next) => { cursor = Option.Some(next) }
+            .None => break,
+        }
+    }
+    queue
+}
+
+/// Fetches missing ancestors one at a time until the author's root, or a post that is gone.
+priv fn climb_to_root(mut e: Engine, mut g: Gather, id: str)
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    for _ in 0..MAX_CLIMB {
+        let posts: Vec<leech.model.Post> = dedup_feed(g.posts.clone(), e.key)
+        let .Some(thread) = stitch_focal_thread(id, posts, e.key) else { return }
+        if !thread.has_more_above || thread.post_ids.is_empty() { return }
+        let .Some(at) = posts.find_index({ p => p.id == thread.post_ids[0] }) else { return }
+        let .Some(parent) = posts[at].in_reply_to_id else { return }
+        let index: PostIndex = PostIndex.of_posts(posts, e.key)
+        // In hand but not joined: the parent is a tombstone, and the climb ends there.
+        if index.contains(parent) { return }
+        let wanted: Vec<str> = [parent.clone()]
+        let root: view str = posts[at].conversation_id
+        if !root.is_empty() && root != parent && !index.contains(root) { wanted.push(root.to_owned()) }
+        fetch_posts(mut e, mut g, wanted, false)?
+        if !PostIndex.of_posts(g.posts, e.key).contains(parent) { return }
+    }
+}

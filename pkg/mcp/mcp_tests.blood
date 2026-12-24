@@ -1,0 +1,329 @@
+/// Protocol, planning, formatting and transport-framing tests. None touch the network: tool
+/// results are queued the way `dispatch.blood` queues them.
+namespace leech.mcp
+
+priv fn t_post(id: str, handle: str, text: str) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "u_$handle",
+        author_handle: handle.clone(),
+        author_name: "Name",
+        text: text.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        created_at_epoch: 0,
+        lang: .None,
+        conversation_id: id.clone(),
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: leech.model.PostStatus.Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "guest",
+        fetched_at_ns: 0,
+    }
+}
+
+priv fn t_feed(move items: Vec<str>, move posts: Vec<leech.model.Post>) -> leech.model.FeedResult {
+    leech.model.FeedResult {
+        item_ids: move items,
+        posts: move posts,
+        users: [],
+        threads: [],
+        meta: leech.model.FeedMeta {
+            target: "@alice",
+            next_cursor: .None,
+            prev_cursor: .None,
+            newest_id: .None,
+            oldest_id: .None,
+            api_calls_used: 1,
+            cache_hits: 0,
+            source_tiers: ["guest"],
+            partial: false,
+            warning: .None,
+        },
+    }
+}
+
+/// Sends one payload and returns the response text, or "" when none is due.
+priv fn exchange(mut s: Session, payload: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.respond(payload, mut out) { out.into_str_lossy() } else { "" }
+}
+
+priv fn request(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn plan_json(name: str, arguments: str) -> Action fails { PlanError } {
+    let v: std.json.Value = std.json.decode<std.json.Value>(arguments) ?? std.json.Value.Null
+    plan_tool_call(name, v)?
+}
+
+priv fn plan_message(name: str, arguments: str) -> str {
+    try {
+        let _ = plan_json(name, arguments)?
+        "planned"
+    } catch {
+        PlanError.UnknownTool { name: unknown } => "unknown $unknown",
+        PlanError.BadArguments { message } => message.clone(),
+    }
+}
+
+priv fn count_of(haystack: str, needle: str) -> u64 { haystack.count(needle) }
+
+test "initialize reports the protocol version and capabilities" {
+    let s: Session = Session.new([])
+    let r: str = exchange(mut s, request(1, "initialize", "{}"))
+    let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
+    let .Some(result) = doc.get_view("result") else { assert false; return }
+    let .Some(version) = result.get_view("protocolVersion") else { assert false; return }
+    assert version.as_str() == Option.Some("2024-11-05")
+    assert r.contains("\"subscribe\":true")
+    assert r.contains("\"name\":\"leech\"")
+}
+
+test "initialized is a notification: it changes state and gets no response" {
+    let s: Session = Session.new([])
+    assert !s.is_initialized()
+    assert exchange(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+    assert s.is_initialized()
+}
+
+test "tools/list returns exactly the six tools in order" {
+    let s: Session = Session.new([])
+    let r: str = exchange(mut s, request(2, "tools/list", "{}"))
+    let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
+    let .Some(result) = doc.get_view("result") else { assert false; return }
+    let .Some(tools) = result.get_view("tools") else { assert false; return }
+    assert tools.len() == 6
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { assert false; return }
+        let .Some(name) = tool.get_view("name") else { assert false; return }
+        assert name.as_str() == Option.Some(TOOL_NAMES[i])
+        let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
+        let .Some(kind) = schema.get_view("type") else { assert false; return }
+        assert kind.as_str() == Option.Some("object")
+    }
+}
+
+test "tools/call answers from the queue, in order, across a batch" {
+    let s: Session = Session.new([])
+    s.queue(Prepared.Done { json: tool_result_json("first \"quoted\"\nline", false) })
+    s.queue(Prepared.Failed { code: jsonrpc.ERR_INVALID_PARAMS, message: "unknown tool: nope" })
+    let a: str = request(1, "tools/call", "{\"name\":\"status\"}")
+    let b: str = request(2, "tools/call", "{\"name\":\"nope\"}")
+    let r: str = exchange(mut s, "[$a,$b]")
+    let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
+    assert doc.len() == 2
+    assert r.contains("first \\\"quoted\\\"\\nline")
+    assert r.contains("\"isError\":false")
+    assert r.contains("-32602")
+    // The queue does not leak into the next payload.
+    assert exchange(mut s, a).contains("-32603")
+}
+
+test "unknown methods and malformed JSON are protocol errors" {
+    let s: Session = Session.new([])
+    assert exchange(mut s, request(1, "nope", "{}")).contains("-32601")
+    assert exchange(mut s, "{oops").contains("-32700")
+    assert exchange(mut s, request(3, "ping", "{}")).contains("\"result\":{}")
+}
+
+test "resources/list shows status and one watch per schedule" {
+    let s: Session = Session.new(["ai_watch"])
+    let r: str = exchange(mut s, request(1, "resources/list", "{}"))
+    assert r.contains("leech://status")
+    assert r.contains("leech://watch/ai_watch")
+    let t: str = exchange(mut s, request(2, "resources/templates/list", "{}"))
+    assert t.contains("leech://post/{id}") && t.contains("leech://user/{handle}")
+}
+
+test "subscriptions gate resource updates" {
+    let s: Session = Session.new(["ai_watch"])
+    let event = leech.automation.AutomationEvent {
+        topic: "ai_watch",
+        resource_uri: "leech://watch/ai_watch",
+        summary: "2 new posts",
+        post_ids: ["1", "2"],
+        timestamp_ns: 0,
+    }
+    assert event_messages(s, event).len() == 0
+    let _ = exchange(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert event_messages(s, event).len() == 1
+    assert exchange(mut s, request(1, "resources/subscribe", "{\"uri\":\"leech://watch/ai_watch\"}")).contains("\"result\":{}")
+    assert event_messages(s, event).len() == 2
+    let _ = exchange(mut s, request(2, "logging/setLevel", "{\"level\":\"error\"}"))
+    assert event_messages(s, event).len() == 1
+    let _ = exchange(mut s, request(3, "resources/unsubscribe", "{\"uri\":\"leech://watch/ai_watch\"}"))
+    assert event_messages(s, event).len() == 0
+    assert exchange(mut s, request(4, "resources/subscribe", "{\"uri\":\"file:///etc/passwd\"}")).contains("-32002")
+}
+
+test "the newest event for a resource replaces the older one" {
+    let s: Session = Session.new([])
+    let event = leech.automation.AutomationEvent {
+        topic: "w",
+        resource_uri: "leech://watch/w",
+        summary: "",
+        post_ids: ["1"],
+        timestamp_ns: 0,
+    }
+    s.record_event(event)
+    event.post_ids = ["2", "3"]
+    s.record_event(event)
+    assert s.recent_post_ids("leech://watch/w") == ["2", "3"]
+    assert s.recent_post_ids("leech://watch/other").is_empty()
+}
+
+test "a cancelled request is recognised once" {
+    let s: Session = Session.new([])
+    let _ = exchange(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}")
+    assert !s.take_cancelled(jsonrpc.Id.int(8))
+    assert s.take_cancelled(jsonrpc.Id.int(7))
+    assert !s.take_cancelled(jsonrpc.Id.int(7))
+}
+
+test "resources/updated is encoded as one notification" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_resource_updated_into("leech://watch/ai_watch", mut out)?
+    assert out.to_str()? == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"leech://watch/ai_watch\"}}"
+}
+
+test "emitted messages are single lines on stdout" {
+    provide { std.sys.Stdio.Capture } {
+        emit_resource_updated("leech://status")?
+        emit_log_message("info", "two\nlines")?
+        let text: str = std.sys.Stdio.Capture.stdout_text()?
+        assert count_of(text, "\n") == 2
+        assert text.ends_with("\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "tool arguments accept a string, a number or an array" {
+    assert plan_json("get_post", "{\"target\":\"20\"}")? == Action.GetPost { ids: ["20"] }
+    assert plan_json("get_post", "{\"target\":20}")? == Action.GetPost { ids: ["20"] }
+    assert plan_json("get_post", "{\"target\":[\"https://x.com/jack/status/20?s=1\",\"20\",\"21\"]}")? == Action.GetPost { ids: ["20", "21"] }
+    assert plan_json("get_user", "{\"target\":\"@Jack\"}")? == Action.GetUser { targets: ["@jack"] }
+    assert plan_json("status", "{}")? == Action.Status
+    assert plan_json("search", "{\"query\":\" from:jack \",\"limit\":\"5\"}")? == Action.Search { query: "from:jack", limit: 5, cursor: .None }
+    assert plan_json("query_cache", "{\"query\":\"x\",\"limit\":100000}")? == Action.QueryCache { query: "x", limit: MAX_LIMIT }
+}
+
+test "feed targets are canonical, and the cursor is carried" {
+    let want = Action.GetPosts { targets: ["@jack", "list:84", "home", "bookmarks"], limit: DEFAULT_LIMIT, cursor: .None }
+    assert plan_json("get_posts", "{\"target\":[\"https://x.com/Jack\",\"https://x.com/i/lists/84\",\"home\",\"bookmarks\"]}")? == want
+    let next = Action.GetPosts { targets: ["@jack"], limit: 5, cursor: .Some("c1") }
+    assert plan_json("get_posts", "{\"target\":\"jack\",\"limit\":5,\"cursor\":\"c1\"}")? == next
+    assert plan_message("get_posts", "{\"target\":[\"a\",\"b\"],\"cursor\":\"c1\"}").contains("single target")
+}
+
+test "bad arguments explain themselves" {
+    assert plan_message("nope", "{}") == "unknown nope"
+    assert plan_message("get_post", "{}").starts_with("target is required")
+    assert plan_message("get_post", "{\"target\":[]}").starts_with("target is required")
+    assert plan_message("get_post", "{\"target\":\"hello\"}").contains("post ID or post URL")
+    assert plan_message("get_posts", "{\"target\":\"a b\"}").contains("list:<id>")
+    assert plan_message("search", "{\"query\":\"  \"}").starts_with("query is required")
+    assert plan_message("search", "{\"query\":\"x\",\"limit\":0}").contains("limit")
+}
+
+test "resource URIs parse strictly" {
+    assert parse_resource_uri("leech://status") == Option.Some(ResourceRef.Status)
+    assert parse_resource_uri("leech://post/20") == Option.Some(ResourceRef.Post { id: "20" })
+    assert parse_resource_uri("leech://user/Jack") == Option.Some(ResourceRef.User { handle: "jack" })
+    assert parse_resource_uri("leech://watch/ai-watch.v2") == Option.Some(ResourceRef.Watch { name: "ai-watch.v2" })
+    for bad in ["leech://", "leech://post/", "leech://post/x", "leech://watch/a/b", "https://x.com", "leech://nope/1"] {
+        assert parse_resource_uri(bad) is .None
+    }
+}
+
+test "the line scanner joins split reads and drops blank lines and CRs" {
+    let s: LineScanner = LineScanner.new()
+    assert s.feed("{\"a\"").is_empty()
+    let got: Vec<Vec<u8>> = s.feed(":1}\r\n\n\r\n{}\n{\"tail\"")
+    assert got.len() == 2
+    assert got[0].to_str()? == "{\"a\":1}"
+    assert got[1].to_str()? == "{}"
+    let .Some(tail) = s.finish() else { assert false; return }
+    assert tail.to_str()? == "{\"tail\""
+    assert s.finish() is .None
+}
+
+test "an oversized line becomes one invalid payload and the stream recovers" {
+    let s: LineScanner = LineScanner.new(4)
+    assert s.feed("123").is_empty()
+    assert s.feed("456").is_empty()
+    let got: Vec<Vec<u8>> = s.feed("789\n{}\n")
+    assert got.len() == 2
+    assert got[0].to_str()? == "!"
+    assert got[1].to_str()? == "{}"
+}
+
+test "http routing refuses foreign origins, paths, methods and media types" {
+    let sse: str = "application/json, text/event-stream"
+    assert route_request(true, false, "/mcp", sse, "") == HttpRoute.Message
+    assert route_request(false, true, "/events", sse, "") == HttpRoute.Listen
+    assert route_request(false, true, "/mcp", sse, "http://localhost:3000") == HttpRoute.Listen
+    assert route_request(true, false, "/mcp", sse, "https://evil.example") == HttpRoute.Refuse { status: 403 }
+    assert route_request(true, false, "/mcp", sse, "http://localhost.evil.example") == HttpRoute.Refuse { status: 403 }
+    assert route_request(true, false, "/nope", sse, "") == HttpRoute.Refuse { status: 404 }
+    assert route_request(true, false, "/events", sse, "") == HttpRoute.Refuse { status: 405 }
+    assert route_request(true, false, "/mcp", "application/json", "") == HttpRoute.Refuse { status: 406 }
+}
+
+test "only loopback addresses count as local" {
+    assert is_loopback_addr("127.0.0.1:8787") && is_loopback_addr("[::1]:8787")
+    assert !is_loopback_addr("0.0.0.0:8787") && !is_loopback_addr("192.168.1.2:8787")
+}
+
+test "markdown nests quotes and prints a repeated quote once" {
+    let a = t_post("1", "alice", "outer")
+    a.quoted_id = .Some("2")
+    let b = t_post("3", "bob", "again")
+    b.quoted_id = .Some("2")
+    let q = t_post("2", "carol", "inner line one\ninner line two")
+    let md: str = format_feed_markdown(t_feed(["1", "3"], [a, b, q]))
+    assert md.contains("> inner line one\n> inner line two")
+    assert count_of(md, "inner line one") == 1
+    assert md.contains("shown above")
+    assert md.contains("https://x.com/alice/status/1")
+}
+
+test "markdown carries the article, the poll and the cursor" {
+    let p = t_post("1", "alice", "read this")
+    p.article = .Some(leech.model.Article {
+        id: "9",
+        title: "Long read",
+        preview_text: "short",
+        markdown: "## Part one\n\nFull body.",
+        cover_image_url: .None,
+        is_full_content: true,
+    })
+    p.poll = .Some(leech.model.Poll {
+        choices: [leech.model.PollChoice { label: "yes", votes: 3 }, leech.model.PollChoice { label: "no", votes: 1 }],
+        ends_at: .None,
+        total_votes: 4,
+    })
+    let feed = t_feed(["1"], [p])
+    feed.meta.next_cursor = .Some("CUR")
+    let md: str = format_feed_markdown(feed)
+    assert md.contains("Article: Long read") && md.contains("Full body.")
+    assert md.contains("yes: 3 (75%)")
+    assert md.contains("CUR")
+}
+
+test "an empty feed says so" {
+    assert format_feed_markdown(t_feed([], [])).contains("No posts found.")
+}

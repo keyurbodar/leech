@@ -1,0 +1,220 @@
+/// Fetches, hydrates, deduplicates and caches X posts and users.
+///
+/// Every read walks the same tiers, cheapest first: the memory and SQLite caches, an anonymous
+/// guest token, the cookie pool, then `api.fxtwitter.com`. Results are entity graphs: each post
+/// and user appears once, however many posts quote it.
+///
+/// The engine itself is single-threaded. Network calls fan out in waves (`dispatch.blood`), and
+/// only the sockets run in parallel, so no lock guards the store or the pool.
+namespace leech.engine
+
+/// Posts returned when the caller does not say.
+pub const DEFAULT_LIMIT: u64 = 20
+
+priv const MEMORY_POSTS: u64 = 4_096
+priv const MEMORY_USERS: u64 = 1_024
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const DAY_SEC: i64 = 86_400
+
+/// How to run one read.
+@derive(Eq, Show)
+pub struct EngineOptions {
+    /// Skip every cache and ask X.
+    pub fresh: bool = false
+    /// Most posts to return.
+    pub limit: u64 = 20
+    /// `next_cursor` from an earlier result for the same target.
+    pub cursor: Option<str> = .None
+    /// Quote levels to hydrate, capped at [[MAX_QUOTE_DEPTH]]. `.None` uses the config.
+    pub max_quote_depth: Option<u8> = .None
+    /// `"off"`, `"stitch"` (free) or `"full"` (spends `TweetDetail` calls). `.None` uses the config.
+    pub thread_mode: Option<str> = .None
+    /// Most requests to spend. A read that runs out returns what it has, marked `partial`.
+    pub budget: Option<u32> = .None
+}
+
+/// The options used when the caller sets nothing.
+pub fn EngineOptions.defaults() -> EngineOptions {
+    EngineOptions {
+        fresh: false,
+        limit: DEFAULT_LIMIT,
+        cursor: .None,
+        max_quote_depth: .None,
+        thread_mode: .None,
+        budget: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum EngineError {
+    Config { message: str },
+    Store { message: str },
+    /// A target this call cannot read, such as a post URL given as a feed.
+    BadTarget { target: str },
+    BadCursor { cursor: str },
+    /// Every tier failed and the cache had nothing either.
+    Unavailable { what: str, message: str },
+}
+
+/// Owns the store, the cookie pool and the caches. Linear: release it with [[Engine.close]].
+pub linear struct Engine {
+    priv cfg: leech.config_store.LeechConfig
+    priv store: leech.store.Store
+    priv registry: leech.registry.Registry
+    priv txid: leech.txid.TxIdGenerator
+    priv pool: leech.pool.Pool
+    priv guest: leech.pool.GuestTokenManager
+    // Keyed by the SipHash of the id: ids come off the network, and `cache` hashes are unkeyed.
+    priv posts: cache.Cache<u64, leech.model.Post>
+    priv users: cache.Cache<u64, leech.model.User>
+    priv key: std.crypto.SipKey
+    /// Operations recently looked up in X's live scripts, and when.
+    priv refreshed: Vec<(str, i64)>
+    priv account_ids: Vec<str>
+    /// The one account that reads `home` and `bookmarks`, which differ per account.
+    priv personal_account: Option<str>
+    priv cookies_path: Option<str>
+}
+
+/// Opens the database and cookies `cfg` names. A missing cookie file is not an error: the guest
+/// and FxTwitter tiers work without one.
+pub fn Engine.open(cfg: leech.config_store.LeechConfig) -> Engine
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { EngineError }
+{
+    let db_path: str = leech.config_store.expand_tilde(cfg.general.db_path)
+    let cookies_path: str = leech.config_store.expand_tilde(cfg.general.cookies_path)
+    let accounts: Vec<leech.model.CookieAccount> = []
+    if std.sys.Fs.exists(cookies_path) ?? false {
+        accounts = try { leech.config_store.load_cookies(.Some(cookies_path.clone()))? } catch {
+            e => fail EngineError.Config { message: "$e" }
+        }
+    }
+    let dir: str = std.path.parent(db_path) ?? ""
+    if dir.len() > 0 {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail EngineError.Store { message: "$e" } }
+    }
+    let store = try { leech.store.open(db_path)? } catch { e => fail store_failure(e) }
+    Engine.new(cfg, accounts, move store, .Some(cookies_path))?
+}
+
+/// Builds an engine over an open store. `cookies_path` is where rotated `ct0` values are saved;
+/// `.None` keeps them in memory only. On failure the store is closed.
+pub fn Engine.new(
+    cfg: leech.config_store.LeechConfig,
+    accounts: Vec<leech.model.CookieAccount>,
+    move store: leech.store.Store,
+    cookies_path: Option<str>,
+) -> Engine
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { EngineError }
+{
+    let parts: Result<EngineParts, EngineError> = try engine_parts()
+    match move parts {
+        .Err(e) => {
+            leech.store.close(move store)
+            fail e
+        }
+        .Ok(p) => {
+            let EngineParts { key, posts, users } = move p
+            let ids: Vec<str> = []
+            for a in accounts { ids.push(a.id.clone()) }
+            let txid = leech.txid.TxIdGenerator.new()
+            // Unreadable saved state only costs one bootstrap.
+            let _ = leech.txid.load_cached(mut txid, mut store) ?? false
+            let pool: leech.pool.Pool = new_pool(cfg, accounts)
+            // Without the saved health every cookie starts out healthy.
+            leech.pool.Pool.restore(mut pool, mut store) ?? ()
+            Engine {
+                cfg: cfg.clone(),
+                store: move store,
+                registry: leech.registry.Registry.new(),
+                txid,
+                pool,
+                guest: leech.pool.GuestTokenManager.new(leech.pool.WEB_BEARER),
+                posts,
+                users,
+                key,
+                personal_account: personal_account(accounts),
+                account_ids: ids,
+                refreshed: [],
+                cookies_path: cookies_path.clone(),
+            }
+        }
+    }
+}
+
+priv struct EngineParts {
+    priv key: std.crypto.SipKey
+    priv posts: cache.Cache<u64, leech.model.Post>
+    priv users: cache.Cache<u64, leech.model.User>
+}
+
+priv fn engine_parts() -> EngineParts needs { std.sys.Random } fails { EngineError } {
+    let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch {
+        e => fail EngineError.Config { message: "no random hash key: $e" }
+    }
+    try {
+        EngineParts {
+            key,
+            posts: cache.Cache.new<u64, leech.model.Post>(cache.Config { max_entries: MEMORY_POSTS })?,
+            users: cache.Cache.new<u64, leech.model.User>(cache.Config { max_entries: MEMORY_USERS })?,
+        }
+    } catch { e => fail EngineError.Config { message: "$e" } }
+}
+
+/// The account labelled `home`, or else the first one.
+priv fn personal_account(accounts: Vec<leech.model.CookieAccount>) -> Option<str> {
+    for a in accounts {
+        if a.labels.contains("home") { return Option.Some(a.id.clone()) }
+    }
+    if accounts.is_empty() { .None } else { Option.Some(accounts[0].id.clone()) }
+}
+
+/// Closes the database.
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { store, .. } = move e
+    leech.store.close(move store)
+}
+
+/// The configuration the engine runs with.
+pub fn Engine.config(e: Engine) -> view leech.config_store.LeechConfig { e.cfg }
+
+/// The random key this engine hashes untrusted ids with, for callers that index its results.
+pub fn Engine.hash_key(e: Engine) -> std.crypto.SipKey { e.key }
+
+/// Full-text search over cached posts. Spends no requests.
+pub fn query_cache(mut e: Engine, fts_query: str, limit: u64) -> leech.model.FeedResult
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let posts: Vec<leech.model.Post> = try { leech.store.search_fts(mut e.store, fts_query, limit)? } catch {
+        err => fail store_failure(err)
+    }
+    let g: Gather = gather_new(.None, 0)
+    let items: Vec<str> = []
+    for p in posts { items.push(p.id.clone()) }
+    g.tally.cache_hits = posts.len().to_u32()
+    tally_saw_tier(mut g.tally, "cache")
+    g.posts = posts
+    finish_feed(e.key, move g, "cache:$fts_query", items, [], .None)
+}
+
+/// Counts of accounts by health and of what the store holds.
+pub fn pool_status(mut e: Engine) -> leech.model.PoolStatusView needs { std.sys.Fs } fails { EngineError } {
+    let (total, healthy, degraded, challenged, dead) = leech.pool.Pool.status_summary(e.pool)
+    let (posts, users, ops) = try { leech.store.stats(mut e.store)? } catch { err => fail store_failure(err) }
+    leech.model.PoolStatusView {
+        total_accounts: total,
+        healthy_accounts: healthy,
+        degraded_accounts: degraded,
+        challenged_accounts: challenged,
+        dead_accounts: dead,
+        cached_posts: posts,
+        cached_users: users,
+        registry_ops: ops,
+    }
+}
+
+priv fn store_failure(e: leech.store.StoreError) -> EngineError { EngineError.Store { message: "$e" } }
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }

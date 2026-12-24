@@ -1,0 +1,253 @@
+/// What one read has collected so far, and the caches it reads and fills.
+namespace leech.engine
+
+/// Requests spent and tiers used by one read.
+priv struct Tally {
+    priv api_calls: u32
+    priv cache_hits: u32
+    priv budget: Option<u32>
+    priv tiers: Vec<str>
+    priv warnings: Vec<str>
+}
+
+/// Whether the budget allows another request.
+priv fn tally_can_spend(t: Tally) -> bool {
+    match t.budget {
+        .Some(most) => t.api_calls < most,
+        .None => true,
+    }
+}
+
+priv fn tally_saw_tier(mut t: Tally, tier: str) {
+    if !t.tiers.contains(tier) { t.tiers.push(tier.clone()) }
+}
+
+/// Notes a problem the caller should hear about. The result becomes `partial`.
+priv fn tally_warn(mut t: Tally, message: str) {
+    if !t.warnings.contains(message) { t.warnings.push(message.clone()) }
+}
+
+/// Posts and users in hand, in arrival order and possibly repeated.
+priv struct Gather {
+    priv posts: Vec<leech.model.Post>
+    priv users: Vec<leech.model.User>
+    /// When the read began. Anything fetched since came from the network and is worth saving.
+    priv since_ns: i64
+    priv tally: Tally
+}
+
+priv fn gather_new(budget: Option<u32>, since_ns: i64) -> Gather {
+    Gather {
+        posts: [],
+        users: [],
+        since_ns,
+        tally: Tally { api_calls: 0, cache_hits: 0, budget: budget.clone(), tiers: [], warnings: [] },
+    }
+}
+
+// ---- caches ----
+
+priv fn id_hash(key: std.crypto.SipKey, id: str) -> u64 { key.hash13(id) }
+
+/// Whether a cached post is recent enough to answer with. Posts settle after a day.
+priv fn post_is_fresh(cfg: leech.config_store.CacheConfig, p: leech.model.Post, now: i64) -> bool {
+    let age_sec: i64 = std.i64.saturating_sub(now, p.fetched_at_ns) / NS_PER_SEC
+    let settled: bool = now / NS_PER_SEC - p.created_at_epoch > DAY_SEC && p.status is .Available
+    let ttl: u64 = if settled { cfg.immutable_post_ttl_sec } else { cfg.recent_post_ttl_sec }
+    age_sec <= ttl.to_i64()
+}
+
+/// Whether a cached post lacks content that a direct fetch would bring.
+priv fn post_is_partial(cfg: leech.config_store.HydrationConfig, p: leech.model.Post) -> bool {
+    if p.article is .Some(a) { return cfg.expand_articles && !a.is_full_content }
+    false
+}
+
+/// Moves the cached posts among `ids` into `g` and returns the ids still missing. With `any_age`
+/// a stale copy will do.
+priv fn take_cached_posts(mut e: Engine, mut g: Gather, ids: [str], any_age: bool) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs } fails { EngineError }
+{
+    let now: i64 = now_ns()
+    let found: std.SecureMap<str, ()> = std.SecureMap.with_key(e.key)
+    let misses: Vec<str> = []
+    for id in ids {
+        let hit: Option<leech.model.Post> = e.posts.get(id_hash(e.key, id))
+        if hit is .Some(p) {
+            if p.id == id && (any_age || usable(e.cfg, p, now)) {
+                found.insert(id.clone(), ())
+                g.posts.push(p.clone())
+                continue
+            }
+        }
+        misses.push(id.clone())
+    }
+    let stored: Vec<leech.model.Post> = try { leech.store.get_posts_by_ids(mut e.store, misses)? } catch {
+        err => fail store_failure(err)
+    }
+    for p in move stored {
+        if !any_age && !usable(e.cfg, p, now) { continue }
+        found.insert(p.id.clone(), ())
+        let _ = e.posts.put(id_hash(e.key, p.id), p.clone())
+        g.posts.push(p)
+    }
+    if found.len() > 0 {
+        g.tally.cache_hits += found.len().to_u32()
+        tally_saw_tier(mut g.tally, "cache")
+    }
+    let missing: Vec<str> = []
+    for id in ids {
+        if !found.contains(id) { missing.push(id.clone()) }
+    }
+    missing
+}
+
+priv fn usable(cfg: leech.config_store.LeechConfig, p: leech.model.Post, now: i64) -> bool {
+    post_is_fresh(cfg.cache, p, now) && !post_is_partial(cfg.hydration, p)
+}
+
+/// Adds network results to `g`. [[save_gathered]] writes them out later, in one batch.
+priv fn gather_add(mut g: Gather, move posts: Vec<leech.model.Post>, move users: Vec<leech.model.User>) {
+    g.posts.append_move(move posts)
+    g.users.append_move(move users)
+}
+
+/// Deduplicates `g` and writes the posts that came from the network, in one transaction.
+/// Deleted and withheld posts stay out of the store, so the last readable copy survives there.
+priv fn save_gathered(mut e: Engine, mut g: Gather) needs { std.sys.Fs } fails { EngineError } {
+    let since: i64 = g.since_ns
+    g.posts = dedup_feed(std.mem.take(mut g.posts), e.key)
+    g.users = dedup_users(std.mem.take(mut g.users), e.key)
+    let posts: Vec<leech.model.Post> = g.posts.filter({ p => p.fetched_at_ns >= since && p.status is .Available })
+    let users: Vec<leech.model.User> = g.users.filter({ u => u.fetched_at_ns >= since })
+    try {
+        leech.store.upsert_posts_batch(mut e.store, posts)?
+        leech.store.upsert_users_batch(mut e.store, users)?
+    } catch { err => fail store_failure(err) }
+    for p in g.posts {
+        if p.fetched_at_ns >= since { let _ = e.posts.put(id_hash(e.key, p.id), p.clone()) }
+    }
+    for u in move users { let _ = e.users.put(id_hash(e.key, u.id), u) }
+}
+
+// ---- snapshots ----
+
+/// What a feed or thread looked like when last fetched. Posts live in the store; this is the
+/// order they were shown in.
+@derive(std.Json)
+priv struct Snapshot {
+    /// When the first item was at the top of the feed.
+    at_ns: i64
+    item_ids: Vec<str>
+    /// Encoded [[PageCursor]] of the page after the last item.
+    next_cursor: Option<str>
+}
+
+/// Longest list of ids a snapshot keeps.
+priv const MAX_SNAPSHOT_ITEMS: u64 = 2_000
+
+priv fn load_snapshot(mut e: Engine, label: str) -> Option<Snapshot> needs { std.sys.Fs } fails { EngineError } {
+    let text: Option<str> = try { leech.store.get_kv(mut e.store, "snapshot:$label")? } catch {
+        err => fail store_failure(err)
+    }
+    let .Some(json) = text else { return .None }
+    // A snapshot an older version wrote is only a cache miss.
+    match (try std.json.decode<Snapshot>(json)) {
+        .Ok(s) => Option.Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn save_snapshot(mut e: Engine, label: str, move snap: Snapshot) needs { std.sys.Fs } fails { EngineError } {
+    if snap.item_ids.len() > MAX_SNAPSHOT_ITEMS {
+        snap.item_ids.truncate(MAX_SNAPSHOT_ITEMS)
+        // The cursor points past the ids just dropped, so resuming from it would leave a gap.
+        snap.next_cursor = .None
+    }
+    try { leech.store.set_kv(mut e.store, "snapshot:$label", std.json.encode<Snapshot>(snap))? } catch {
+        err => fail store_failure(err)
+    }
+}
+
+// ---- results ----
+
+/// Ids of `roots` and of everything they quote or repost, as far as `posts` reaches.
+priv fn reachable(roots: [str], posts: [leech.model.Post], key: std.crypto.SipKey) -> std.SecureMap<str, ()> {
+    let at: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    for i in 0..posts.len() { at.insert(posts[i].id.clone(), i) }
+    let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    let queue: Vec<str> = dedup_ids(roots, key)
+    while queue.try_pop() is .Some(id) {
+        if seen.contains(id) { continue }
+        if at.get_cloned(id) is .Some(i) {
+            if posts[i].quoted_id is .Some(q) { queue.push(q.clone()) }
+            if posts[i].retweeted_id is .Some(r) { queue.push(r.clone()) }
+        }
+        seen.insert(id, ())
+    }
+    seen
+}
+
+/// Builds the result for `items`: only posts reachable from them, only users who wrote one, and
+/// threads limited to posts that are included.
+priv fn finish_feed(
+    key: std.crypto.SipKey,
+    move g: Gather,
+    target: str,
+    items: [str],
+    move threads: Vec<leech.model.ThreadView>,
+    next_cursor: Option<str>,
+) -> leech.model.FeedResult {
+    let roots: Vec<str> = items.to_vec()
+    for t in threads {
+        for id in t.post_ids { roots.push(id.clone()) }
+    }
+    let Gather { posts, users, tally, .. } = move g
+    let all: Vec<leech.model.Post> = dedup_feed(move posts, key)
+    let keep = reachable(roots, all, key)
+    all.retain({ p => keep.contains(p.id) })
+    let have: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    let authors: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    for p in all {
+        have.insert(p.id.clone(), ())
+        authors.insert(p.author_id.clone(), ())
+    }
+    let people: Vec<leech.model.User> = dedup_users(move users, key)
+    people.retain({ u => authors.contains(u.id) })
+    let shown: Vec<str> = dedup_ids(items, key)
+    shown.retain({ id => have.contains(id) })
+    let newest: Option<str> = extreme_id(shown, true)
+    let oldest: Option<str> = extreme_id(shown, false)
+    let Tally { api_calls, cache_hits, tiers, warnings, .. } = move tally
+    leech.model.FeedResult {
+        item_ids: shown,
+        posts: all,
+        users: people,
+        threads,
+        meta: leech.model.FeedMeta {
+            target: target.clone(),
+            next_cursor: next_cursor.clone(),
+            prev_cursor: .None,
+            newest_id: newest,
+            oldest_id: oldest,
+            api_calls_used: api_calls,
+            cache_hits,
+            source_tiers: tiers,
+            partial: !warnings.is_empty(),
+            warning: if warnings.is_empty() { .None } else { Option.Some(std.text.join(warnings, "; ")) },
+        },
+    }
+}
+
+/// The newest of `ids`, or the oldest.
+priv fn extreme_id(ids: [str], want_newest: bool) -> Option<str> {
+    let best: Option<str> = .None
+    for id in ids {
+        let wins: bool = match best {
+            .Some(b) => if want_newest { id_is_newer(id, b) } else { id_is_newer(b, id) },
+            .None => true,
+        }
+        if wins { best = Option.Some(id.clone()) }
+    }
+    best
+}

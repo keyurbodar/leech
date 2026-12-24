@@ -1,0 +1,305 @@
+/// Runs planned requests on the engine, then lets the pure session write the response.
+namespace leech.mcp
+
+/// One schedule per line, for the `status` tool.
+pub fn schedule_lines(cfg: leech.config_store.LeechConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in cfg.schedules {
+        out.push("${s.name}: ${s.cron} ${s.strategy} (${s.targets.len()} targets)")
+    }
+    out
+}
+
+/// The name of every schedule, which is also the name of its watch resource.
+pub fn watch_names(cfg: leech.config_store.LeechConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in cfg.schedules { out.push(s.name.clone()) }
+    out
+}
+
+/// Engine options for one call under `cfg`.
+pub fn engine_options(
+    cfg: leech.config_store.LeechConfig,
+    limit: u64,
+    cursor: Option<str>,
+) -> leech.engine.EngineOptions {
+    leech.engine.EngineOptions {
+        fresh: false,
+        limit,
+        cursor: cursor.clone(),
+        max_quote_depth: .Some(std.num.min<u32>(cfg.hydration.max_quote_depth, 3).to_u8()),
+        thread_mode: .Some(cfg.hydration.thread_mode.clone()),
+        budget: .None,
+    }
+}
+
+priv fn wants_json(cfg: leech.config_store.LeechConfig) -> bool { cfg.general.default_format == "json" }
+
+priv fn render_feed(cfg: leech.config_store.LeechConfig, feed: leech.model.FeedResult) -> str {
+    if wants_json(cfg) { std.json.encode<leech.model.FeedResult>(feed) } else { format_feed_markdown(feed) }
+}
+
+priv fn render_users(cfg: leech.config_store.LeechConfig, users: Vec<leech.model.User>) -> str {
+    if wants_json(cfg) { std.json.encode<Vec<leech.model.User>>(users) } else { format_user_markdown(users) }
+}
+
+/// Whether `feed` holds `id` as part of a thread worth fetching whole.
+priv fn is_thread_member(cfg: leech.config_store.LeechConfig, feed: leech.model.FeedResult, id: str) -> bool {
+    for p in feed.posts {
+        if p.id != id { continue }
+        if p.in_reply_to_user_id is .Some(parent) && parent == p.author_id { return true }
+        return cfg.hydration.thread_mode == "full" && p.in_reply_to_id is .None && p.metrics.replies > 0
+    }
+    false
+}
+
+/// Fetches posts, and the surrounding self-thread when one post was asked for.
+priv fn fetch_posts(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    ids: [str],
+) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { leech.engine.EngineError }
+{
+    let opts = engine_options(cfg, std.num.max<u64>(ids.len(), 1), .None)
+    let feed: leech.model.FeedResult = leech.engine.get_posts_by_ids(mut engine, ids, opts)?
+    if ids.len() != 1 || !is_thread_member(cfg, feed, ids[0]) { return feed }
+    // The post itself is already in hand, so a thread that fails to load only costs its context.
+    let whole: Option<leech.model.FeedResult> = try {
+        .Some(leech.engine.get_thread(mut engine, ids[0], false, engine_options(cfg, DEFAULT_LIMIT, .None))?)
+    } catch {
+        _ => .None,
+    }
+    if whole is .Some(thread) {
+        if !thread.posts.is_empty() { return thread.clone() }
+    }
+    feed
+}
+
+/// Runs one action and renders its result as text.
+priv fn run_action(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    action: Action,
+) -> str
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { leech.engine.EngineError }
+{
+    match action {
+        .GetPost { ids } => render_feed(cfg, fetch_posts(mut engine, cfg, ids)?),
+        .GetPosts { targets, limit, cursor } =>
+            render_feed(cfg, leech.engine.get_feed(mut engine, targets, engine_options(cfg, limit, cursor))?),
+        .GetUser { targets } =>
+            render_users(cfg, leech.engine.get_users(mut engine, targets, engine_options(cfg, targets.len(), .None))?),
+        .Search { query, limit, cursor } =>
+            render_feed(cfg, leech.engine.search(mut engine, query, "latest", engine_options(cfg, limit, cursor))?),
+        .QueryCache { query, limit } => render_feed(cfg, leech.engine.query_cache(mut engine, query, limit)?),
+        .Status => render_status(mut engine, cfg)?,
+    }
+}
+
+priv fn render_status(mut engine: leech.engine.Engine, cfg: leech.config_store.LeechConfig) -> str
+    needs { std.sys.Fs }
+    fails { leech.engine.EngineError }
+{
+    let view: leech.model.PoolStatusView = leech.engine.pool_status(mut engine)?
+    if wants_json(cfg) {
+        std.json.encode<leech.model.PoolStatusView>(view)
+    } else {
+        format_status_markdown(view, schedule_lines(cfg))
+    }
+}
+
+/// Answers one `tools/call`. Bad arguments and engine failures become tool results marked
+/// `isError`, so the calling model can read them and retry.
+priv fn prepare_tool_call(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    params: ToolCallParams,
+) -> Prepared needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let arguments: std.json.Value = match params.arguments {
+        .Some(v) => v.clone(),
+        .None => std.json.Value.Null,
+    }
+    let planned: Result<Action, PlanError> = try plan_tool_call(params.name, arguments)
+    match planned {
+        .Ok(action) => {
+            try {
+                Prepared.Done { json: tool_result_json(run_action(mut engine, cfg, action)?, false) }
+            } catch {
+                e => Prepared.Done { json: tool_result_json("${params.name} failed: $e", true) },
+            }
+        },
+        .Err(.UnknownTool { name }) =>
+            Prepared.Failed { code: jsonrpc.ERR_INVALID_PARAMS, message: "unknown tool: $name" },
+        .Err(.BadArguments { message }) => Prepared.Done { json: tool_result_json(message, true) },
+    }
+}
+
+priv fn not_found(uri: str) -> Prepared {
+    Prepared.Failed { code: ERR_RESOURCE_NOT_FOUND, message: "resource not found: $uri" }
+}
+
+/// The targets of the schedule named `name`, as feed targets.
+priv fn watch_targets(cfg: leech.config_store.LeechConfig, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in cfg.schedules {
+        if s.name != name { continue }
+        for t in s.targets {
+            if normalize_feed_target(t) is .Some(target) { out.push(target.clone()) }
+        }
+    }
+    out
+}
+
+/// Renders the resource behind `uri`, or `.None` when it does not exist.
+priv fn read_resource(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    session: Session,
+    uri: str,
+) -> Option<str>
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { leech.engine.EngineError }
+{
+    let .Some(target) = parse_resource_uri(uri) else { return .None }
+    match target {
+        .Status => .Some(render_status(mut engine, cfg)?),
+        .Post { id } => {
+            let feed: leech.model.FeedResult = fetch_posts(mut engine, cfg, [id.clone()])?
+            if feed.posts.is_empty() { .None } else { .Some(format_feed_markdown(feed)) }
+        },
+        .User { handle } => {
+            let users: Vec<leech.model.User> =
+                leech.engine.get_users(mut engine, ["@$handle"], engine_options(cfg, 1, .None))?
+            if users.is_empty() { .None } else { .Some(format_user_markdown(users)) }
+        },
+        .Watch { name } => {
+            // Posts from the newest event are cached, so they cost nothing to show again.
+            let ids: Vec<str> = session.recent_post_ids(uri)
+            if !ids.is_empty() {
+                let opts = engine_options(cfg, ids.len(), .None)
+                return .Some(format_feed_markdown(leech.engine.get_posts_by_ids(mut engine, ids, opts)?))
+            }
+            let targets: Vec<str> = watch_targets(cfg, name)
+            if targets.is_empty() { return .None }
+            let opts = engine_options(cfg, DEFAULT_LIMIT, .None)
+            .Some(format_feed_markdown(leech.engine.get_feed(mut engine, targets, opts)?))
+        },
+    }
+}
+
+priv fn prepare_resource_read(
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    session: Session,
+    uri: str,
+) -> Prepared needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        match read_resource(mut engine, cfg, session, uri)? {
+            .Some(text) => Prepared.Done { json: resource_contents_json(uri, text) },
+            .None => not_found(uri),
+        }
+    } catch {
+        e => Prepared.Failed { code: jsonrpc.ERR_INTERNAL_ERROR, message: "reading $uri failed: $e" },
+    }
+}
+
+priv fn bad_params() -> Prepared {
+    Prepared.Failed { code: jsonrpc.ERR_INVALID_PARAMS, message: "invalid params" }
+}
+
+/// Runs one request that needs the engine. Other requests are the session's own business and
+/// queue nothing.
+priv fn prepare_request(
+    mut session: Session,
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    request: jsonrpc.Request,
+) needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if request.method == "tools/call" {
+        let params: Option<ToolCallParams> = try {
+            .Some(request.decode_params<ToolCallParams>()?)
+        } catch {
+            jsonrpc.RpcError { .. } => .None,
+        }
+        let answer: Prepared = match params {
+            .Some(p) => prepare_tool_call(mut engine, cfg, p),
+            .None => bad_params(),
+        }
+        session.queue(answer)
+    } else if request.method == "resources/read" {
+        let params: Option<ResourceParams> = try {
+            .Some(request.decode_params<ResourceParams>()?)
+        } catch {
+            jsonrpc.RpcError { .. } => .None,
+        }
+        let answer: Prepared = match params {
+            .Some(p) => prepare_resource_read(mut engine, cfg, session, p.uri),
+            .None => bad_params(),
+        }
+        session.queue(answer)
+    }
+}
+
+/// Runs every engine request in `payload`, queueing one answer each, in order. Malformed payloads
+/// queue nothing: the session reports them itself.
+priv fn prepare_payload(
+    mut session: Session,
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    payload: [u8],
+) needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let incoming: Option<jsonrpc.Incoming> = try {
+        .Some(jsonrpc.parse_incoming_bytes(payload)?)
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+    let items: Vec<jsonrpc.IncomingItem> = match incoming {
+        .Some(.Single { item }) => [item.clone()],
+        .Some(.Batch { items }) => items.clone(),
+        .None => [],
+    }
+    for item in items {
+        if item is .Request { request } {
+            prepare_request(mut session, mut engine, cfg, request)
+        }
+    }
+}
+
+/// Handles one JSON-RPC payload end to end, appending the response to `out`. Returns whether
+/// there is a response to send.
+pub fn handle_message(
+    mut session: Session,
+    mut engine: leech.engine.Engine,
+    cfg: leech.config_store.LeechConfig,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    prepare_payload(mut session, mut engine, cfg, payload)
+    session.respond(payload, mut out)
+}
+
+/// The ID of `payload` when it is a single request.
+pub fn request_id(payload: [u8]) -> Option<jsonrpc.Id> {
+    try {
+        let view: jsonrpc.RequestView = jsonrpc.parse_request_view(payload)?
+        match view.id {
+            .Some(id) => .Some(id.to_id()?),
+            .None => .None,
+        }
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+}
+
+/// Whether `payload` is a single notification, which must be handled ahead of queued requests so
+/// that a cancellation can still overtake the request it names.
+pub fn is_notification(payload: [u8]) -> bool {
+    try {
+        jsonrpc.parse_request_view(payload)?.is_notification()
+    } catch {
+        jsonrpc.Error { .. } => false,
+    }
+}

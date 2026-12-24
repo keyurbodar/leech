@@ -1,0 +1,266 @@
+/// FxTwitter API v2 responses. The v1 names (`tweet`, `retweets`, `tweets`) are read as well.
+///
+/// FxTwitter answers a repost with the original post, so nothing here is marked as a retweet.
+namespace leech.parser
+
+priv const FX_TIER: str = "fxtwitter"
+
+/// The response root, after turning a server-side failure into an error.
+priv fn fx_check(root: std.json.DocNode) fails { ParseError } {
+    if !root.is_object() { fail ParseError.MissingData { what: "response object" } }
+    let code: u64 = js_count(root, "code") ?? 200
+    // 401 and 404 describe the post or account and are answered as `.None`.
+    if code == 429 || code >= 500 {
+        fail ParseError.Api { code: std.num.min<u64>(code, 999).to_i64(), message: js_str(root, "message") ?? "FxTwitter error" }
+    }
+}
+
+priv fn fx_focal(root: std.json.DocNode) -> Option<std.json.DocNode> from { root } {
+    if js_obj(root, "status") is .Some(s) { return .Some(s) }
+    js_obj(root, "tweet")
+}
+
+/// Parses `/2/status/{id}`: the post, then the other posts embedded in it, then all authors.
+pub fn parse_fxtwitter_status(
+    json_body: str, now_ns: i64,
+) -> (Option<leech.model.Post>, Vec<leech.model.Post>, Vec<leech.model.User>) fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    fx_check(root)?
+    let g: EntityGraph = new_graph()
+    let id: Option<str> = match fx_focal(root) {
+        .Some(s) => fx_post(s, now_ns, 0, mut g),
+        .None => if root.get("code").is_none() { fail js_missing(root, "status") } else { .None },
+    }
+    split_focal(move g, id)
+}
+
+/// Parses `/2/thread/{id}` or a conversation: the thread in order, then any replies.
+pub fn parse_fxtwitter_thread(
+    json_body: str, now_ns: i64,
+) -> (Vec<leech.model.Post>, Vec<leech.model.User>) fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    fx_check(root)?
+    let focal: Option<std.json.DocNode> = fx_focal(root)
+    if focal.is_none() && root.get("thread").is_none() && root.get("code").is_none() {
+        fail js_missing(root, "thread")
+    }
+    let g: EntityGraph = new_graph()
+    fx_posts(root, "thread", now_ns, mut g)
+    if focal is .Some(s) {
+        let _ = fx_post(s, now_ns, 0, mut g)
+    }
+    fx_posts(root, "replies", now_ns, mut g)
+    let EntityGraph { posts, users, .. } = move g
+    (posts, users)
+}
+
+/// Parses `/2/profile/{handle}`. `.None` means the account is missing or suspended.
+pub fn parse_fxtwitter_user(json_body: str, now_ns: i64) -> Option<leech.model.User> fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    fx_check(root)?
+    let .Some(u) = js_obj(root, "user") else {
+        if root.get("code").is_none() { fail js_missing(root, "user") }
+        return .None
+    }
+    fx_user(u, now_ns)
+}
+
+/// Parses a profile, search or list page: `results` holds posts and grouped threads.
+pub fn parse_fxtwitter_statuses(json_body: str, now_ns: i64) -> ParsedTimeline fails { ParseError } {
+    let doc: std.json.Doc = js_doc(json_body)?
+    let root: std.json.DocNode = doc.root()
+    fx_check(root)?
+    let .Some(results) = root.get("results") else { fail js_missing(root, "results") }
+    let w: TimelineWalk = new_walk()
+    let it: std.json.DocElems = results.elems()
+    while it.next(results) is .Some(row) {
+        if row.get("statuses") is .Some(group) {
+            let gt: std.json.DocElems = group.elems()
+            while gt.next(group) is .Some(s) { fx_item(s, now_ns, mut w) }
+        } else {
+            fx_item(row, now_ns, mut w)
+        }
+    }
+    w.top = js_sub_str(root, "cursor", "top")
+    w.bottom = js_sub_str(root, "cursor", "bottom")
+    finish_walk(move w)
+}
+
+priv fn fx_item(s: std.json.DocNode, now_ns: i64, mut w: TimelineWalk) {
+    let .Some(id) = fx_post(s, now_ns, 0, mut w.graph) else { return }
+    if js_true(s, "is_pinned") {
+        mark_pinned(mut w.graph, id)
+        w.pinned = .Some(id.clone())
+    }
+    list_item(mut w, id)
+}
+
+priv fn fx_posts(root: std.json.DocNode, key: str, now_ns: i64, mut g: EntityGraph) {
+    let .Some(list) = root.get(key) else { return }
+    let it: std.json.DocElems = list.elems()
+    while it.next(list) is .Some(s) {
+        let _ = fx_post(s, now_ns, 0, mut g)
+    }
+}
+
+/// Adds a status or tombstone, and the posts it quotes, and answers its id.
+priv fn fx_post(s: std.json.DocNode, now_ns: i64, quote_depth: u64, mut g: EntityGraph) -> Option<str> {
+    let .Some(id) = js_id(s, "id") else { return .None }
+    if js_str_is(s, "type", "tombstone") {
+        let reason: str = js_str(s, "message") ?? js_str(s, "reason") ?? "Unavailable"
+        add_post(mut g, stub_post(id, .Tombstone(reason), FX_TIER, now_ns))
+        return .Some(id)
+    }
+    let quote: Option<std.json.DocNode> = js_obj(s, "quote")
+    let can_quote: bool = quote_depth < MAX_QUOTE_DEPTH
+    let post: leech.model.Post = fx_build(s, id, now_ns, mut g)
+    if quote is .Some(q) {
+        post.quoted_id = js_id(q, "id")
+        post.quote_truncated_at_max_depth = !can_quote
+    }
+    add_post(mut g, move post)
+    if quote is .Some(q) && can_quote {
+        let _ = fx_post(q, now_ns, quote_depth + 1, mut g)
+    }
+    .Some(id)
+}
+
+priv fn fx_build(s: std.json.DocNode, id: str, now_ns: i64, mut g: EntityGraph) -> leech.model.Post {
+    let post: leech.model.Post = stub_post(id, .Available, FX_TIER, now_ns)
+    if js_obj(s, "author") is .Some(a) {
+        post.author_id = js_id(a, "id") ?? ""
+        post.author_handle = js_text(a, "screen_name")
+        post.author_name = js_text(a, "name")
+        if fx_user(a, now_ns) is .Some(u) { add_user(mut g, u.clone()) }
+    }
+    post.text = js_text(s, "text")
+    post.created_at = js_text(s, "created_at")
+    post.created_at_epoch = match js_count(s, "created_timestamp") {
+        // The bound keeps a hostile value inside `i64`.
+        .Some(t) => std.num.min<u64>(t, 253_402_300_799).to_i64(),
+        .None => post_epoch(post.created_at, id),
+    }
+    post.lang = js_str(s, "lang")
+    post.in_reply_to_id = fx_reply_id(s)
+    // FxTwitter names no conversation; only a post that starts one is known to be its own.
+    if post.in_reply_to_id.is_none() { post.conversation_id = id.clone() }
+    post.metrics = leech.model.Metrics {
+        likes: js_count(s, "likes") ?? 0,
+        retweets: js_count(s, "reposts") ?? js_count(s, "retweets") ?? 0,
+        replies: js_count(s, "replies") ?? 0,
+        quotes: js_count(s, "quotes") ?? 0,
+        bookmarks: js_count(s, "bookmarks") ?? 0,
+        views: js_count(s, "views"),
+    }
+    if js_obj(s, "media") is .Some(m) { fx_media(m, mut post.media) }
+    if s.get("raw_text") is .Some(rt) {
+        if rt.get("facets") is .Some(f) { fx_facets(f, mut post) }
+    }
+    if js_obj(s, "article") is .Some(a) { post.article = .Some(parse_article(a)) }
+    if js_obj(s, "poll") is .Some(p) { post.poll = .Some(fx_poll(p)) }
+    if js_obj(s, "card") is .Some(c) { post.card = fx_card(c) }
+    post
+}
+
+/// `replying_to` is `{ "status": id }` in v2; v1 puts the id in `replying_to_status`.
+priv fn fx_reply_id(s: std.json.DocNode) -> Option<str> {
+    if js_obj(s, "replying_to") is .Some(r) { return js_id(r, "status") }
+    js_id(s, "replying_to_status")
+}
+
+priv fn fx_facets(facets: std.json.DocNode, mut post: leech.model.Post) {
+    let it: std.json.DocElems = facets.elems()
+    while it.next(facets) is .Some(f) {
+        if js_str_is(f, "type", "url") {
+            if js_first_str(f, ["replacement", "original"]) is .Some(u) { post.urls.push(u.clone()) }
+        } else if js_str_is(f, "type", "hashtag") {
+            if js_str(f, "original") is .Some(h) { post.hashtags.push(h.clone()) }
+        } else if js_str_is(f, "type", "mention") {
+            if js_str(f, "original") is .Some(m) { post.mentions.push(m.clone()) }
+        }
+    }
+}
+
+priv fn fx_media(m: std.json.DocNode, mut out: Vec<leech.model.Media>) {
+    if m.get("all") is .Some(all) && all.is_array() {
+        fx_media_list(all, mut out)
+        return
+    }
+    if m.get("photos") is .Some(list) { fx_media_list(list, mut out) }
+    if m.get("videos") is .Some(list) { fx_media_list(list, mut out) }
+}
+
+priv fn fx_media_list(list: std.json.DocNode, mut out: Vec<leech.model.Media>) {
+    let it: std.json.DocElems = list.elems()
+    while it.next(list) is .Some(m) {
+        let .Some(kind) = media_kind(m) else { continue }
+        let .Some(url) = js_str(m, "url") else { continue }
+        push_media(mut out, leech.model.Media {
+            id: js_id(m, "id") ?? "",
+            kind: kind,
+            url: url,
+            alt_text: js_first_str(m, ["altText", "alt_text"]),
+            width: js_dim(m, "width"),
+            height: js_dim(m, "height"),
+            duration_ms: fx_duration_ms(m),
+        })
+    }
+}
+
+/// Fractional seconds to milliseconds; photos have none.
+priv fn fx_duration_ms(m: std.json.DocNode) -> Option<u64> {
+    let seconds: f64 = m.get("duration")?.as_f64()?
+    if seconds > 0.0 { .Some((seconds * 1000.0 + 0.5).to_u64()) } else { .None }
+}
+
+priv fn fx_poll(p: std.json.DocNode) -> leech.model.Poll {
+    let choices: Vec<leech.model.PollChoice> = []
+    let sum: u64 = 0
+    if p.get("choices") is .Some(list) {
+        let it: std.json.DocElems = list.elems()
+        while it.next(list) is .Some(c) {
+            let votes: u64 = js_count(c, "count") ?? 0
+            sum = sum.saturating_add(votes)
+            choices.push(leech.model.PollChoice { label: js_text(c, "label"), votes: votes })
+        }
+    }
+    leech.model.Poll { choices: choices, ends_at: js_str(p, "ends_at"), total_votes: js_count(p, "total_votes") ?? sum }
+}
+
+priv fn fx_card(c: std.json.DocNode) -> Option<leech.model.LinkCard> {
+    let .Some(url) = js_str(c, "url") else { return .None }
+    .Some(leech.model.LinkCard {
+        url: url,
+        title: js_str(c, "title"),
+        description: js_str(c, "description"),
+        domain: js_str(c, "domain"),
+        image_url: js_sub_str(c, "image", "url"),
+    })
+}
+
+priv fn fx_user(u: std.json.DocNode, now_ns: i64) -> Option<leech.model.User> {
+    let .Some(id) = js_id(u, "id") else { return .None }
+    let verified: bool = match js_obj(u, "verification") {
+        .Some(v) => js_true(v, "verified"),
+        .None => js_true(u, "verified"),
+    }
+    .Some(leech.model.User {
+        id: id,
+        handle: js_text(u, "screen_name"),
+        name: js_text(u, "name"),
+        bio: js_text(u, "description"),
+        avatar_url: js_str(u, "avatar_url"),
+        banner_url: js_str(u, "banner_url"),
+        location: js_str(u, "location"),
+        website: js_sub_str(u, "website", "url"),
+        verified: verified,
+        followers_count: js_count(u, "followers") ?? 0,
+        following_count: js_count(u, "following") ?? 0,
+        posts_count: js_count(u, "statuses") ?? js_count(u, "tweets") ?? 0,
+        created_at: js_text(u, "joined"),
+        fetched_at_ns: now_ns,
+    })
+}

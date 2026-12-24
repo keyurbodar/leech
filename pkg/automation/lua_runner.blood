@@ -1,0 +1,299 @@
+/// Sandboxed Lua 5.1 hooks. A script defines `on_posts(posts)` and may call:
+///
+/// - `leech.emit_event(topic, detail)`: `detail` is a summary string, or a table with `id` or
+///   `ids`, plus `summary` or `title`.
+/// - `leech.cache_search(query, limit)`: an array of cached posts.
+/// - `leech.log(message)`: a line for the operator.
+namespace leech.automation
+
+/// Most events one run may emit.
+pub const MAX_EVENTS_PER_RUN: u64 = 256
+
+/// Most log lines one run may write.
+pub const MAX_LOGS_PER_RUN: u64 = 256
+
+/// Most distinct cache searches one run may make.
+pub const MAX_SEARCHES_PER_RUN: u64 = 16
+
+/// Most posts one cache search hands back.
+pub const MAX_SEARCH_RESULTS: u64 = 100
+
+/// Longest topic, summary or log line kept, in bytes.
+priv const MAX_TEXT_LEN: u64 = 2_048
+
+priv const HOST_SEARCH: str = "__leech_cache_search"
+priv const HOST_EMIT: str = "__leech_emit_event"
+priv const HOST_LOG: str = "__leech_log"
+
+/// Builds the `leech` table, then hides the raw host functions behind it.
+priv const PRELUDE: str = """
+    leech = {
+        cache_search = __leech_cache_search,
+        emit_event = __leech_emit_event,
+        log = __leech_log,
+    }
+    __leech_cache_search = nil
+    __leech_emit_event = nil
+    __leech_log = nil
+    """
+
+/// What one script run produced.
+@derive(Eq, Show)
+pub struct LuaOutcome {
+    pub events: Vec<AutomationEvent>
+    pub logs: Vec<str>
+}
+
+/// A cache lookup a script asked for.
+@derive(Eq, Show)
+pub struct LuaSearch {
+    pub query: str
+    pub limit: u64
+}
+
+/// What one attempt at a script ended in.
+pub enum LuaStep {
+    /// The script finished.
+    Done { outcome: LuaOutcome },
+    /// The script needs this search answered. Answer it with [[LuaRunner.answer]] and run again.
+    NeedsSearch { search: LuaSearch },
+}
+
+/// Runs scripts, each in a fresh VM.
+///
+/// `lua.Host` calls cannot borrow the engine, so a script that asks for a search nobody has
+/// answered yet is stopped. The caller answers it, and the script restarts from the top with the
+/// answer in hand. Events and logs come only from the attempt that finished, so nothing is
+/// emitted twice.
+pub struct LuaRunner {
+    priv key: std.crypto.SipKey
+    priv limits: lua.Limits
+    priv answers: Vec<(LuaSearch, Vec<leech.model.Post>)>
+}
+
+/// Limits for user scripts, tighter than the interpreter's own defaults.
+pub fn default_lua_limits() -> lua.Limits {
+    lua.Limits {
+        max_steps: 5_000_000,
+        max_depth: 100,
+        max_tables: 65_536,
+        max_mem_bytes: 33_554_432,
+    }
+}
+
+/// Creates a runner whose VMs hash with `key`. Pass a random key: post text is untrusted.
+pub fn LuaRunner.new(key: std.crypto.SipKey, limits: lua.Limits = default_lua_limits()) -> LuaRunner {
+    LuaRunner { key, limits, answers: [] }
+}
+
+/// Records the answer to a [[LuaStep.NeedsSearch]].
+pub fn LuaRunner.answer(mut r: LuaRunner, move search: LuaSearch, move posts: Vec<leech.model.Post>) {
+    r.answers.push((search, posts))
+}
+
+/// Forgets every recorded answer. Call it between scripts so that searches see fresh data.
+pub fn LuaRunner.reset(mut r: LuaRunner) { r.answers.clear() }
+
+/// Makes one attempt at `source`: loads it, then calls its `on_posts(posts)` if it defines one.
+pub fn LuaRunner.step(
+    r: LuaRunner,
+    source: str,
+    posts: [leech.model.Post],
+    now_ns: i64,
+) -> LuaStep fails { AutomationError } {
+    let state = std.sync.Shared.new_mutex(HostState {
+        answers: r.answers.clone(),
+        pending: .None,
+        events: [],
+        logs: [],
+        now_ns,
+    })
+    let result = provide { LeechHost(state.share()) } { try run_script(r.key, r.limits, source, posts) }
+    let (pending, events, logs) = std.sync.Shared.with_mutex(state) { mut st =>
+        (std.mem.take(mut st.pending), std.mem.take(mut st.events), std.mem.take(mut st.logs))
+    }
+    std.sync.Shared.release_mutex(move state)
+    // An unanswered search stops the script with an error, so look for one before the result.
+    if pending is .Some(search) {
+        if r.answers.len() >= MAX_SEARCHES_PER_RUN {
+            fail .Script { message: "a script may make at most ${MAX_SEARCHES_PER_RUN} cache searches" }
+        }
+        return .NeedsSearch(search)
+    }
+    match result {
+        .Ok(_) => .Done(LuaOutcome { events, logs }),
+        .Err(e) => fail .Script { message: e.message.clone() },
+    }
+}
+
+priv fn run_script(
+    key: std.crypto.SipKey,
+    limits: lua.Limits,
+    source: str,
+    posts: [leech.model.Post],
+) needs { lua.Host } fails { lua.Error } {
+    let vm = lua.Vm.with_hash_key(key, limits)?
+    vm.register_fn(HOST_SEARCH)?
+    vm.register_fn(HOST_EMIT)?
+    vm.register_fn(HOST_LOG)?
+    let _ = vm.eval_with_host(PRELUDE)?
+    let _ = vm.eval_with_host(source)?
+    if vm.get_global("on_posts")? is .Function {
+        let args: Vec<lua.Value> = [posts_to_lua(posts)]
+        let _ = vm.call_with_host("on_posts", args)?
+    }
+}
+
+priv struct HostState {
+    priv answers: Vec<(LuaSearch, Vec<leech.model.Post>)>
+    priv pending: Option<LuaSearch>
+    priv events: Vec<AutomationEvent>
+    priv logs: Vec<str>
+    priv now_ns: i64
+}
+
+priv layer LeechHost(move state: std.sync.Shared<std.sync.Mutex<HostState>>): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => host_call(mut st, name, args)? }
+    }
+    fn print(line: str) {
+        std.sync.Shared.with_mutex(state) { mut st => push_log(mut st, line) }
+    }
+}
+
+priv fn host_call(mut st: HostState, name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if name == HOST_SEARCH { return host_search(mut st, args)? }
+    if name == HOST_EMIT { return host_emit(mut st, args)? }
+    if name == HOST_LOG {
+        push_log(mut st, text_arg(args, 0) ?? "")
+        return []
+    }
+    fail lua.Error.host("unknown host function '$name'")
+}
+
+priv fn host_search(mut st: HostState, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let .Some(query) = text_arg(args, 0) else { fail lua.Error.host("cache_search needs a query string") }
+    let asked: i64 = 20
+    if args.len() > 1 {
+        if lua.Value.as_i64(args[1]) is .Some(n) { asked = n }
+    }
+    let limit = std.num.clamp(asked, 1, MAX_SEARCH_RESULTS.to_i64()).to_u64()
+    let search = LuaSearch { query, limit }
+    for i in 0..st.answers.len() {
+        if st.answers[i].0 == search { return [posts_to_lua(st.answers[i].1)] }
+    }
+    st.pending = .Some(search)
+    // `Limit` is the one kind that `pcall` cannot swallow, so the script always stops here.
+    fail lua.Error { kind: .Limit, message: "waiting for a cache search" }
+}
+
+priv fn host_emit(mut st: HostState, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let .Some(topic) = text_arg(args, 0) else { fail lua.Error.host("emit_event needs a topic string") }
+    if topic.is_empty() { fail lua.Error.host("emit_event needs a topic") }
+    if st.events.len() >= MAX_EVENTS_PER_RUN { fail lua.Error.host("too many events") }
+    let summary: str = ""
+    let post_ids: Vec<str> = []
+    if args.len() > 1 {
+        summary = lua_text(args[1]) ?? ""
+        if args[1] is .Table(_) {
+            summary = field_text(args[1], "summary") ?? field_text(args[1], "title") ?? ""
+            if field_text(args[1], "id") is .Some(id) { post_ids.push(id) }
+            if lua.Value.get_view(args[1], "ids") is .Some(ids) { push_ids(mut post_ids, ids) }
+        }
+    }
+    st.events.push(AutomationEvent {
+        resource_uri: watch_uri(topic),
+        topic,
+        summary,
+        post_ids,
+        timestamp_ns: st.now_ns,
+    })
+    []
+}
+
+priv fn push_ids(mut out: Vec<str>, ids: lua.Value) {
+    if ids is .Table(entries) {
+        for entry in entries {
+            if lua_text(entry.value) is .Some(id) { out.push(id) }
+        }
+    }
+}
+
+priv fn push_log(mut st: HostState, line: str) {
+    if st.logs.len() < MAX_LOGS_PER_RUN { st.logs.push(clip(line)) }
+}
+
+priv fn text_arg(args: [lua.Value], i: u64) -> Option<str> {
+    if i >= args.len() { return .None }
+    lua_text(args[i])
+}
+
+priv fn field_text(table: lua.Value, name: str) -> Option<str> {
+    match lua.Value.get_view(table, name) {
+        .Some(v) => lua_text(v),
+        .None => .None,
+    }
+}
+
+/// Text of a string, whole number or boolean, clipped to [[MAX_TEXT_LEN]].
+priv fn lua_text(v: lua.Value) -> Option<str> {
+    if lua.Value.as_i64(v) is .Some(n) { return .Some("$n") }
+    if lua.Value.as_bool(v) is .Some(b) { return .Some("$b") }
+    match lua.Value.to_str(v) {
+        .Some(s) => .Some(clip(s)),
+        .None => .None,
+    }
+}
+
+priv fn clip(s: str) -> str {
+    if s.len() <= MAX_TEXT_LEN { return s.clone() }
+    let end = s.floor_char_boundary(MAX_TEXT_LEN)
+    s[0..end].clone()
+}
+
+/// Converts posts to a Lua array of tables.
+pub fn posts_to_lua(posts: [leech.model.Post]) -> lua.Value {
+    let entries: Vec<lua.Entry> = Vec.with_capacity(posts.len())
+    for i in 0..posts.len() {
+        entries.push(lua.Entry { key: .Num((i + 1).to_f64()), value: post_to_lua(posts[i]) })
+    }
+    .Table(entries)
+}
+
+/// Converts one post to a Lua table. Ids are strings, because a Lua number cannot hold a
+/// snowflake exactly.
+pub fn post_to_lua(p: leech.model.Post) -> lua.Value {
+    let t: Vec<lua.Entry> = []
+    put_text(mut t, "id", p.id)
+    put_text(mut t, "author", p.author_handle)
+    put_text(mut t, "author_id", p.author_id)
+    put_text(mut t, "author_name", p.author_name)
+    put_text(mut t, "text", p.text)
+    put_text(mut t, "created_at", p.created_at)
+    put(mut t, "created_at_epoch", lua.Value.from_i64(p.created_at_epoch))
+    put_text(mut t, "url", "https://x.com/${p.author_handle}/status/${p.id}")
+    put_text(mut t, "conversation_id", p.conversation_id)
+    put(mut t, "is_retweet", .Bool(p.is_retweet))
+    put(mut t, "is_pinned", .Bool(p.is_pinned))
+    put(mut t, "likes", .Num(p.metrics.likes.to_f64()))
+    put(mut t, "retweets", .Num(p.metrics.retweets.to_f64()))
+    put(mut t, "replies", .Num(p.metrics.replies.to_f64()))
+    put(mut t, "quotes", .Num(p.metrics.quotes.to_f64()))
+    put(mut t, "has_media", .Bool(!p.media.is_empty()))
+    put(mut t, "has_article", .Bool(p.article is .Some(_)))
+    if p.quoted_id is .Some(id) { put_text(mut t, "quoted_id", id) }
+    if p.in_reply_to_id is .Some(id) { put_text(mut t, "in_reply_to_id", id) }
+    if p.article is .Some(a) {
+        put_text(mut t, "article_title", a.title)
+        put_text(mut t, "article_markdown", a.markdown)
+    }
+    .Table(t)
+}
+
+priv fn put_text(mut t: Vec<lua.Entry>, name: str, value: str) {
+    put(mut t, name, lua.Value.from_str(value))
+}
+
+priv fn put(mut t: Vec<lua.Entry>, name: str, move value: lua.Value) {
+    t.push(lua.Entry { key: lua.Value.from_str(name), value })
+}

@@ -1,0 +1,251 @@
+/// The JSON-RPC handler behind every transport. A `jsonrpc.Handler` cannot perform effects, so
+/// `dispatch.blood` runs the engine first and queues each answer here, in request order.
+namespace leech.mcp
+
+/// The answer to one `tools/call` or `resources/read`, computed before the handler runs.
+@derive(Eq, Show)
+pub enum Prepared {
+    Done { json: str },
+    Failed { code: i32, message: str },
+}
+
+@derive(std.Json)
+pub struct ToolCallParams {
+    pub name: str
+    pub arguments: Option<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct ResourceParams {
+    pub uri: str
+}
+
+@derive(std.Json)
+priv struct CancelledParams {
+    @std.Json(rename: "requestId")
+    request_id: jsonrpc.Id
+}
+
+@derive(std.Json)
+priv struct LevelParams {
+    level: str
+}
+
+/// Log levels in rising severity, as MCP spells them.
+pub const LOG_LEVELS: [str; 8] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+
+/// The rank of `level` in [[LOG_LEVELS]].
+pub fn log_level_rank(level: str) -> Option<u64> {
+    for i in 0..LOG_LEVELS.len() {
+        if LOG_LEVELS[i] == level { return .Some(i) }
+    }
+    .None
+}
+
+/// State one MCP connection accumulates.
+pub struct Session {
+    priv initialized: bool
+    priv min_log_rank: u64
+    priv subscriptions: Vec<str>
+    priv cancelled: Vec<jsonrpc.Id>
+    priv watches: Vec<str>
+    priv recent: Vec<leech.automation.AutomationEvent>
+    priv prepared: Vec<Prepared>
+    priv next_prepared: u64
+}
+
+/// Most cancellations remembered at once; the oldest are forgotten first.
+priv const MAX_CANCELLED: u64 = 256
+
+/// Most distinct resources one session may subscribe to.
+priv const MAX_SUBSCRIPTIONS: u64 = 1024
+
+/// Most resources whose newest event is remembered. Lua scripts choose their own topics.
+priv const MAX_RECENT_EVENTS: u64 = 256
+
+/// A session whose `resources/list` shows one watch per name in `watches`.
+pub fn Session.new(move watches: Vec<str>) -> Session {
+    Session {
+        initialized: false,
+        min_log_rank: 1,
+        subscriptions: [],
+        cancelled: [],
+        watches,
+        recent: [],
+        prepared: [],
+        next_prepared: 0,
+    }
+}
+
+/// Whether the client finished the handshake. Servers must not send notifications before this.
+pub fn Session.is_initialized(s: Session) -> bool { s.initialized }
+
+/// Whether the client subscribed to `uri`.
+pub fn Session.is_subscribed(s: Session, uri: str) -> bool { s.subscriptions.contains(uri) }
+
+/// Whether the client wants log messages at `level`.
+pub fn Session.wants_log(s: Session, level: str) -> bool {
+    if log_level_rank(level) is .Some(rank) { rank >= s.min_log_rank } else { false }
+}
+
+/// Reports whether the client cancelled `id`, and forgets the cancellation.
+pub fn Session.take_cancelled(mut s: Session, id: jsonrpc.Id) -> bool {
+    for i in 0..s.cancelled.len() {
+        if s.cancelled[i] == id {
+            let _ = s.cancelled.remove(i) ?? jsonrpc.Id.null()
+            return true
+        }
+    }
+    false
+}
+
+/// Forgets every cancellation. Call it when no request is waiting: a cancellation that came too
+/// late must not drop a later request that reuses the ID, as separate HTTP clients do.
+pub fn Session.clear_cancelled(mut s: Session) { s.cancelled.clear() }
+
+/// Remembers `event` as the newest for its resource, so `resources/read` can show its posts.
+pub fn Session.record_event(mut s: Session, event: leech.automation.AutomationEvent) {
+    for i in 0..s.recent.len() {
+        if s.recent[i].resource_uri == event.resource_uri {
+            s.recent[i] = event.clone()
+            return
+        }
+    }
+    if s.recent.len() >= MAX_RECENT_EVENTS { return }
+    s.recent.push(event.clone())
+}
+
+/// The posts of the newest event on `uri`; empty when there was none.
+pub fn Session.recent_post_ids(s: Session, uri: str) -> Vec<str> {
+    for i in 0..s.recent.len() {
+        if s.recent[i].resource_uri == uri { return s.recent[i].post_ids.clone() }
+    }
+    []
+}
+
+/// Queues the answer to the next `tools/call` or `resources/read` that [[Session.respond]] meets.
+pub fn Session.queue(mut s: Session, move answer: Prepared) { s.prepared.push(answer) }
+
+/// Answers one payload (single or batch) from the queued results, appending to `out`. Returns
+/// whether there is a response to send. The queue is empty afterwards.
+pub fn Session.respond(mut s: Session, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    let owned: Session = std.mem.replace<Session>(mut s, Session.new([]))
+    let server: jsonrpc.Server<Session> = jsonrpc.Server.new<Session>(move owned)
+    let answered: bool = server.handle_into(payload, mut out)
+    s = server.into_handler()
+    s.prepared.clear()
+    s.next_prepared = 0
+    answered
+}
+
+/// Writes the next queued answer.
+priv fn write_prepared(mut s: Session, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+    let answer: Option<Prepared> = s.prepared.get_cloned(s.next_prepared)
+    s.next_prepared += 1
+    match answer {
+        .Some(.Done { json }) => write_raw(json, mut out)?,
+        .Some(.Failed { code, message }) => fail jsonrpc.RpcError.new(code, message.clone()),
+        .None => fail jsonrpc.RpcError.internal_error("the request was not executed"),
+    }
+}
+
+priv fn write_raw(json: str, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+    let ok: bool = try {
+        out.raw(json)?
+        true
+    } catch {
+        jsonrpc.Error { .. } => false,
+    }
+    if !ok { fail jsonrpc.RpcError.internal_error("the result is not valid JSON") }
+}
+
+/// The subscribable URI in `req`, refusing URIs that name no leech resource.
+priv fn subscription_uri(req: jsonrpc.RequestView) -> str fails { jsonrpc.RpcError } {
+    let p: ResourceParams = req.decode_params<ResourceParams>()?
+    if parse_resource_uri(p.uri) is .None {
+        fail jsonrpc.RpcError.new(ERR_RESOURCE_NOT_FOUND, "resource not found: ${p.uri}")
+    }
+    p.uri.clone()
+}
+
+impl jsonrpc.Handler for Session {
+    fn call(mut h: Self, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        if req.method_eq("tools/call") || req.method_eq("resources/read") {
+            write_prepared(mut h, mut out)?
+            return
+        }
+        if req.method_eq("initialize") {
+            write_raw(initialize_json(), mut out)?
+            return
+        }
+        if req.method_eq("ping") {
+            write_raw("{}", mut out)?
+            return
+        }
+        if req.method_eq("tools/list") {
+            write_raw(tools_list_json(), mut out)?
+            return
+        }
+        if req.method_eq("resources/list") {
+            write_raw(resources_list_json(h.watches), mut out)?
+            return
+        }
+        if req.method_eq("resources/templates/list") {
+            write_raw(resource_templates_json(), mut out)?
+            return
+        }
+        if req.method_eq("resources/subscribe") {
+            let uri: str = subscription_uri(req)?
+            if !h.subscriptions.contains(uri) {
+                if h.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                    fail jsonrpc.RpcError.invalid_params("too many subscriptions")
+                }
+                h.subscriptions.push(uri)
+            }
+            write_raw("{}", mut out)?
+            return
+        }
+        if req.method_eq("resources/unsubscribe") {
+            let uri: str = subscription_uri(req)?
+            let kept: Vec<str> = []
+            for s in h.subscriptions {
+                if s != uri { kept.push(s.clone()) }
+            }
+            h.subscriptions = kept
+            write_raw("{}", mut out)?
+            return
+        }
+        if req.method_eq("logging/setLevel") {
+            let p: LevelParams = req.decode_params<LevelParams>()?
+            if log_level_rank(p.level) is .Some(rank) {
+                h.min_log_rank = rank
+            } else {
+                fail jsonrpc.RpcError.invalid_params("unknown log level: ${p.level}")
+            }
+            write_raw("{}", mut out)?
+            return
+        }
+        let name: str = try { req.method_str()? } catch { jsonrpc.Error { .. } => "" }
+        fail jsonrpc.RpcError.method_not_found_name(name)
+    }
+
+    fn notify(mut h: Self, req: jsonrpc.RequestView) {
+        if req.method_eq("notifications/initialized") {
+            h.initialized = true
+            return
+        }
+        if req.method_eq("notifications/cancelled") {
+            let id: Option<jsonrpc.Id> = try {
+                .Some(req.decode_params<CancelledParams>()?.request_id)
+            } catch {
+                jsonrpc.RpcError { .. } => .None,
+            }
+            if id is .Some(which) {
+                if h.cancelled.len() >= MAX_CANCELLED {
+                    let _ = h.cancelled.remove(0) ?? jsonrpc.Id.null()
+                }
+                h.cancelled.push(which.clone())
+            }
+        }
+    }
+}

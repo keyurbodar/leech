@@ -1,0 +1,43 @@
+namespace leech.parser
+
+test "parse_target reads post and article references" {
+    for s in [
+        "12345", " 12345 ", "post:12345", "https://x.com/user/status/12345?s=20",
+        "https://twitter.com/i/web/status/12345", "https://x.com/i/article/12345",
+        "https://x.com/user/article/12345", "x.com/user/status/12345/photo/1",
+        "https://mobile.twitter.com/user/statuses/12345#frag", "HTTPS://X.COM/user/Status/12345",
+    ] {
+        assert parse_target(s) == ParsedTarget.PostId("12345")
+    }
+}
+
+test "parse_target reads handles and user ids" {
+    for s in ["@alice_1", "alice_1", "https://x.com/alice_1", "x.com/alice_1/", "https://x.com/alice_1/with_replies?x=1"] {
+        assert parse_target(s) == ParsedTarget.UserHandle("alice_1")
+    }
+    // An all-digit handle needs its `@`.
+    assert parse_target("@123") == ParsedTarget.UserHandle("123")
+    assert parse_target("user:99") == ParsedTarget.UserId("99")
+    assert parse_target("https://x.com/i/user/99") == ParsedTarget.UserId("99")
+}
+
+test "parse_target reads lists, home and bookmarks" {
+    for s in ["list:77", "LIST: 77", "https://x.com/i/lists/77", "https://twitter.com/i/lists/77?a=b"] {
+        assert parse_target(s) == ParsedTarget.ListId("77")
+    }
+    for s in ["home", "Home", "https://x.com/home", "https://x.com", "x.com/"] {
+        assert parse_target(s) == ParsedTarget.Home
+    }
+    for s in ["bookmarks", "https://x.com/i/bookmarks", "x.com/i/bookmarks?x"] {
+        assert parse_target(s) == ParsedTarget.Bookmarks
+    }
+    assert parse_target("@home") == ParsedTarget.UserHandle("home")
+}
+
+test "parse_target answers odd input without trapping" {
+    assert parse_target("") == ParsedTarget.UserHandle("")
+    for s in ["@", "/", "://", "é", "list:é", "é/status/1é", "https://", "?", "a.b", "status/"] {
+        let got: ParsedTarget = parse_target(s)
+        assert got == got.clone()
+    }
+}

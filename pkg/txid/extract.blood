@@ -1,0 +1,235 @@
+/// Reads the signing inputs out of X's HTML and scripts by plain text search.
+namespace leech.txid
+
+priv const ASSET_BASE: str = "https://abs.twimg.com/responsive-web/client-web/ondemand.s."
+priv const VITE_ENTRY: str = "https://abs.twimg.com/x-web/x-web/entry-client"
+
+priv fn index_of(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(s, needle, from)?) } catch { _ => .None }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') }
+
+priv fn is_word(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+/// `s` from `from` up to the first quote, backslash, `<`, `>` or whitespace.
+priv fn until_delimiter(s: str, from: u64) -> str {
+    let end: u64 = from
+    while end < s.len() {
+        let c: u8 = s.byte(end)
+        if c <= ' ' || c == '"' || c == '\'' || c == '`' || c == '\\' || c == '<' || c == '>' { break }
+        end += 1
+    }
+    s[from..end].clone()
+}
+
+/// Whether `word` ends right before byte `end`. Compares bytes, so any `end` is safe in UTF-8.
+priv fn ends_at(s: str, end: u64, word: str) -> bool {
+    if end < word.len() || end > s.len() { return false }
+    let start: u64 = end - word.len()
+    for i in 0..word.len() {
+        if s.byte(start + i) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// The value of attribute `name` in one `<tag ..>`, with `&amp;` decoded.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let from: u64 = 0
+    while index_of(tag, name, from) is .Some(at) {
+        from = at + name.len()
+        let starts_word: bool = at > 0 && tag.byte(at - 1) <= ' '
+        if !starts_word || from + 1 >= tag.len() || tag.byte(from) != '=' { continue }
+        let quote: u8 = tag.byte(from + 1)
+        if quote != '"' && quote != '\'' { continue }
+        let mark: str = if quote == '"' { "\"" } else { "'" }
+        let .Some(end) = index_of(tag, mark, from + 2) else { return .None }
+        let raw_val: str = tag[from + 2..end].clone()
+        return .Some(raw_val.replace("&amp;", "&"))
+    }
+    .None
+}
+
+/// The tag starting at `at`, through its `>`.
+priv fn tag_at(html: str, at: u64) -> str {
+    let end: u64 = index_of(html, ">", at) ?? html.len()
+    html[at..end].clone()
+}
+
+/// The `twitter-site-verification` key.
+priv fn verification_key(html: str) -> Option<str> {
+    let from: u64 = 0
+    while index_of(html, "<meta", from) is .Some(at) {
+        let tag: str = tag_at(html, at)
+        from = at + 5
+        if tag.contains("twitter-site-verification") {
+            return attribute(tag, "content")
+        }
+    }
+    .None
+}
+
+/// The second `<path>`'s `d` of loading animation number `which`.
+priv fn animation_path(html: str, which: u64) -> Option<str> {
+    // Scripts and styles on the page also name these ids, so match the attribute.
+    let .Some(from) = index_of(html, "id=\"loading-x-anim-$which\"", 0) else { return .None }
+    let end: u64 = index_of(html, "</svg>", from) ?? html.len()
+    let .Some(first) = index_of(html, "<path", from) else { return .None }
+    let .Some(second) = index_of(html, "<path", first + 5) else { return .None }
+    if second >= end { return .None }
+    attribute(tag_at(html, second), "d")
+}
+
+/// The key positions in a script: every `(x[12], 16)`, in order.
+priv fn key_indices(js: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while index_of(js, "],", from) is .Some(close) {
+        from = close + 2
+        let start: u64 = close
+        while start > 0 && is_digit(js.byte(start - 1)) { start -= 1 }
+        let digits: u64 = close - start
+        if digits == 0 || digits > 2 || start < 3 { continue }
+        if js.byte(start - 1) != '[' || !is_word(js.byte(start - 2)) || js.byte(start - 3) != '(' { continue }
+        let at: u64 = from
+        while at < js.len() && js.byte(at) <= ' ' { at += 1 }
+        if at + 3 > js.len() || js.byte(at) != '1' || js.byte(at + 1) != '6' || js.byte(at + 2) != ')' { continue }
+        out.push(std.num.parse_u64(js[start..close]) ?? 0)
+    }
+    out
+}
+
+/// The webpack build's `ondemand.s` script URL: its chunk id from the name table, then the hash
+/// under the same id in the hash table.
+priv fn ondemand_url(html: str) -> Option<str> {
+    let name_at: u64 = index_of(html, ":\"ondemand.s\"", 0) ?? (index_of(html, ":'ondemand.s'", 0) ?? html.len())
+    if name_at >= html.len() { return .None }
+    let start: u64 = name_at
+    while start > 0 && is_digit(html.byte(start - 1)) { start -= 1 }
+    if start == name_at { return .None }
+    let id: str = html[start..name_at].clone()
+    let entry: str = ",$id:\""
+    let from: u64 = 0
+    while index_of(html, entry, from) is .Some(at) {
+        from = at + entry.len()
+        let end: u64 = from
+        while end < html.len() && is_hex(html.byte(end)) { end += 1 }
+        // The name table has the same id, but `ondemand.s` stops at its first non-hex byte.
+        if end > from && end < html.len() && html.byte(end) == '"' {
+            let hash: str = html[from..end].clone()
+            return .Some("${ASSET_BASE}${hash}a.js")
+        }
+    }
+    .None
+}
+
+/// The Vite build's entry script URL.
+priv fn vite_entry_url(html: str) -> Option<str> {
+    let .Some(at) = index_of(html, VITE_ENTRY, 0) else { return .None }
+    let url: str = until_delimiter(html, at)
+    if url.ends_with(".js") { .Some(url) } else { .None }
+}
+
+/// The names of the modules an entry script imports statically from `./assets/`.
+priv fn static_imports(js: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while index_of(js, "./assets/", from) is .Some(at) {
+        from = at + 9
+        if at == 0 || !(ends_at(js, at - 1, "from") || ends_at(js, at - 1, "import")) { continue }
+        let name: str = until_delimiter(js, from)
+        if name.ends_with(".js") && !name.contains("/") && !out.contains(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// The chunk that computes transaction ids: in a module naming the header, the one lazy import
+/// whose default export is called at once, ``import(`./x.js`).then(e=>e.default())``.
+priv fn signing_chunk(js: str) -> Option<str> {
+    if !js.contains("client-transaction-id") { return .None }
+    let from: u64 = 0
+    while index_of(js, ".default())", from) is .Some(at) {
+        from = at + 11
+        // Look back over `w` and `w=>` to the `.then(` that must sit right after the import.
+        let window: u64 = if at > 160 { at - 160 } else { 0 }
+        let start: u64 = at
+        while start > window && js.byte(start - 1) != '(' { start -= 1 }
+        if start < 8 || !ends_at(js, start, ").then(") { continue }
+        let quote_end: u64 = start - 8
+        let open: u64 = quote_end
+        while open > window && js.byte(open - 1) != '(' { open -= 1 }
+        if open + 3 >= quote_end || !ends_at(js, open + 3, "./") { continue }
+        let name: str = js[open + 3..quote_end].clone()
+        if name.ends_with(".js") && !name.contains("/") { return .Some(name) }
+    }
+    .None
+}
+
+/// The part of `url` through its last `/`.
+priv fn directory(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1) != '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+/// Whether `url` is an `https` page of X itself. Redirects and forms may lead nowhere else.
+priv fn is_x_url(url: str) -> bool {
+    for base in ["https://x.com/", "https://www.x.com/", "https://twitter.com/", "https://www.twitter.com/"] {
+        if url.starts_with(base) { return true }
+    }
+    false
+}
+
+/// The `/x/migrate?tok=..` URL a migration page links or refreshes to.
+priv fn migrate_url(html: str) -> Option<str> {
+    let from: u64 = 0
+    while index_of(html, "https://", from) is .Some(at) {
+        from = at + 8
+        let url: str = until_delimiter(html, at).replace("&amp;", "&")
+        if is_x_url(url) && url.contains("/migrate") && url.contains("tok=") {
+            return .Some(url)
+        }
+    }
+    .None
+}
+
+/// A form the migration page submits by script.
+priv struct MigrateForm {
+    priv action: str,
+    priv is_get: bool,
+    priv body: str,
+}
+
+/// The migration form (`name="f"`, or one posting to `/x/migrate`) with its inputs encoded.
+priv fn migrate_form(html: str) -> Option<MigrateForm> {
+    let from: u64 = 0
+    while index_of(html, "<form", from) is .Some(at) {
+        from = at + 5
+        let tag: str = tag_at(html, at)
+        let action: str = attribute(tag, "action") ?? "https://x.com/x/migrate"
+        if attribute(tag, "name") != .Some("f") && !action.contains("/x/migrate") { continue }
+        if !is_x_url(action) { continue }
+        let end: u64 = index_of(html, "</form>", at) ?? html.len()
+        let body: str = ""
+        let cursor: u64 = from
+        while index_of(html, "<input", cursor) is .Some(input_at) {
+            if input_at >= end { break }
+            cursor = input_at + 6
+            let input: str = tag_at(html, input_at)
+            let .Some(name) = attribute(input, "name") else { continue }
+            if body.len() > 0 { body.push("&") }
+            std.url.encode_component(mut body, name)
+            body.push("=")
+            std.url.encode_component(mut body, attribute(input, "value") ?? "")
+        }
+        let is_get: bool = std.text.eq_ignore_ascii_case(attribute(tag, "method") ?? "post", "get")
+        return .Some(MigrateForm { action, is_get, body })
+    }
+    .None
+}

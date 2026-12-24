@@ -1,0 +1,79 @@
+/// Keeps cookie health and rate-limit windows across runs, in `leech.store`.
+namespace leech.pool
+
+/// Saves account `id`: its health and every bucket used so far. Does nothing for an unknown id.
+pub fn Pool.save_account(p: Pool, id: str, mut store: leech.store.Store, now_ns: i64) needs { std.sys.Fs } fails { leech.store.StoreError } {
+    let .Some(i) = p.index.lookup(id) else { return }
+    leech.store.save_cookie_health(mut store, health_row(p.accounts[i], now_ns))?
+    for (name, n) in p.bucket_ids.entries() {
+        if n >= p.accounts[i].buckets.len() { continue }
+        let b: BucketState = p.accounts[i].buckets[n]
+        leech.store.save_bucket_quota(mut store, leech.store.BucketQuotaRow {
+            account_id: id.clone(),
+            bucket: name.clone(),
+            limit_val: b.limit,
+            remaining: b.remaining,
+            reset_epoch: b.reset_epoch,
+            parked_until_ns: b.parked_until_ns,
+            ewma_ms: b.ewma_ms,
+        })?
+    }
+}
+
+/// Loads what [[Pool.save_account]] saved, for the accounts this pool has. Call it before the first
+/// [[Pool.acquire]].
+pub fn Pool.restore(mut p: Pool, mut store: leech.store.Store) needs { std.sys.Fs } fails { leech.store.StoreError } {
+    for row in leech.store.load_cookie_health(mut store)? {
+        if p.index.lookup(row.id) is .Some(i) { p.accounts[i].state = state_from_row(row) }
+    }
+    for row in leech.store.load_bucket_quotas(mut store)? {
+        restore_bucket(mut p, row)
+    }
+}
+
+priv fn restore_bucket(mut p: Pool, row: leech.store.BucketQuotaRow) {
+    let .Some(i) = p.index.lookup(row.account_id) else { return }
+    if row.limit_val == 0 { return }
+    let n: u64 = bucket_number(mut p, row.bucket)
+    let limit: u32 = p.cfg.default_bucket_limit
+    grow_buckets(mut p.accounts[i], n, limit)
+    // Requests open in the earlier run are gone.
+    p.accounts[i].buckets[n] = BucketState {
+        limit: row.limit_val,
+        remaining: std.num.min<u32>(row.remaining, row.limit_val),
+        reset_epoch: row.reset_epoch,
+        in_flight: 0,
+        parked_until_ns: row.parked_until_ns,
+        ewma_ms: row.ewma_ms,
+    }
+}
+
+priv fn health_row(a: AccountSlot, now_ns: i64) -> leech.store.CookieHealthRow {
+    let (state, reason, errors, until_ns, at_ns) = match a.state {
+        .Healthy => ("healthy", "", 0u32, 0i64, now_ns),
+        .Degraded { consecutive_errors, backoff_until_ns } => ("degraded", "", consecutive_errors, backoff_until_ns, now_ns),
+        .Challenged { until_ns, reason } => ("challenged", reason.clone(), 0u32, until_ns, now_ns),
+        .Dead { reason, since_ns } => ("dead", reason.clone(), 0u32, 0i64, since_ns),
+    }
+    leech.store.CookieHealthRow {
+        id: a.id.clone(),
+        state,
+        reason,
+        consecutive_errors: errors,
+        backoff_until_ns: until_ns,
+        updated_at_ns: at_ns,
+    }
+}
+
+priv fn state_from_row(row: leech.store.CookieHealthRow) -> AccountState {
+    if row.state == "dead" {
+        return AccountState.Dead { reason: row.reason.clone(), since_ns: row.updated_at_ns }
+    }
+    if row.state == "challenged" {
+        return AccountState.Challenged { until_ns: row.backoff_until_ns, reason: row.reason.clone() }
+    }
+    if row.state == "degraded" {
+        return AccountState.Degraded { consecutive_errors: row.consecutive_errors, backoff_until_ns: row.backoff_until_ns }
+    }
+    AccountState.Healthy
+}

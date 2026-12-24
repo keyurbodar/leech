@@ -1,0 +1,379 @@
+/// X Articles: DraftJS `content_state` blocks rendered as Markdown.
+namespace leech.parser
+
+priv const STYLE_BOLD: u8 = 1
+priv const STYLE_ITALIC: u8 = 2
+priv const STYLE_STRIKE: u8 = 4
+priv const STYLE_CODE: u8 = 8
+/// List levels that keep their own number; deeper items share the last one.
+priv const MAX_LIST_DEPTH: u64 = 7
+
+/// What the previous block was, which decides the separator before the next one.
+@derive(Copy)
+priv enum BlockKind {
+    Start,
+    Text,
+    List,
+    Code,
+}
+
+/// Parses an article result: GraphQL's (`rest_id`, `content_state`) or FxTwitter's (`id`, `content`).
+priv fn parse_article(a: std.json.DocNode) -> leech.model.Article {
+    let content: Option<std.json.DocNode> = article_content(a)
+    let markdown: str = match content {
+        .Some(c) => render_blocks(a, c),
+        .None => "",
+    }
+    if markdown.is_empty() { markdown = js_text(a, "plain_text") }
+    let full: bool = !markdown.is_empty()
+    let cover: Option<str> = match js_obj(a, "cover_media") {
+        .Some(m) => media_info_image(m),
+        .None => .None,
+    }
+    leech.model.Article {
+        id: js_id(a, "rest_id") ?? js_id(a, "id") ?? "",
+        title: js_text(a, "title"),
+        preview_text: js_text(a, "preview_text"),
+        markdown: markdown,
+        cover_image_url: cover,
+        is_full_content: full,
+    }
+}
+
+priv fn article_content(a: std.json.DocNode) -> Option<std.json.DocNode> from { a } {
+    if js_obj(a, "content_state") is .Some(c) { return .Some(c) }
+    js_obj(a, "content")
+}
+
+/// The still image of an article media object, or a video's poster.
+priv fn media_info_image(m: std.json.DocNode) -> Option<str> {
+    let info: std.json.DocNode = match js_obj(m, "media_info") { .Some(x) => x, .None => m }
+    let direct: Option<str> = js_first_str(info, ["original_img_url", "media_url_https"])
+    either_str(move direct, js_sub_str(info, "preview_image", "original_img_url"))
+}
+
+priv fn media_info_video(m: std.json.DocNode) -> Option<str> {
+    let .Some(info) = js_obj(m, "media_info") else { return .None }
+    if info.get("variants") is .Some(v) { return best_mp4(v) }
+    media_mp4(info)
+}
+
+priv fn article_media_markdown(a: std.json.DocNode, id: str, label: str) -> str {
+    if a.get("media_entities") is .Some(list) {
+        let it: std.json.DocElems = list.elems()
+        while it.next(list) is .Some(m) {
+            if js_str_is(m, "media_id", id) || js_str_is(m, "media_key", id) || js_str_is(m, "id", id) {
+                return media_markdown(label, media_info_image(m), media_info_video(m))
+            }
+        }
+    }
+    if js_obj(a, "cover_media") is .Some(c) {
+        if js_str_is(c, "media_id", id) || js_str_is(c, "media_key", id) {
+            return media_markdown(label, media_info_image(c), media_info_video(c))
+        }
+    }
+    ""
+}
+
+priv fn render_atomic_entity(a: std.json.DocNode, e: std.json.DocNode, mut parts: Vec<str>) {
+    let .Some(data) = js_obj(e, "data") else {
+        if entity_is(e, "DIVIDER") { parts.push("---") }
+        return
+    }
+    if entity_is(e, "DIVIDER") {
+        parts.push("---")
+    } else if entity_is(e, "MARKDOWN") {
+        if js_str(data, "markdown") is .Some(md) { parts.push(md.trim()) }
+    } else if entity_is(e, "TWEET") {
+        if js_id(data, "tweetId") is .Some(id) { parts.push("> [Embedded post](https://x.com/i/status/$id)") }
+    } else if entity_is(e, "LINK") {
+        if js_str(data, "url") is .Some(url) { parts.push("<${url.trim()}>") }
+    } else {
+        push_entity_media(a, data, mut parts)
+    }
+}
+
+priv fn render_atomic_range(a: std.json.DocNode, content: std.json.DocNode, range: std.json.DocNode, mut parts: Vec<str>) {
+    let .Some(key) = js_id(range, "key") else { return }
+    let .Some(map) = content.get("entityMap") else { return }
+    if map.is_object() {
+        if js_obj(map, key) is .Some(e) { render_atomic_entity(a, e, mut parts) }
+        return
+    }
+    let it: std.json.DocElems = map.elems()
+    while it.next(map) is .Some(entry) {
+        if (js_id(entry, "key") ?? "") == key {
+            if js_obj(entry, "value") is .Some(e) { render_atomic_entity(a, e, mut parts) }
+            return
+        }
+    }
+}
+
+priv fn range_link_url(content: std.json.DocNode, range: std.json.DocNode) -> Option<str> {
+    let .Some(key) = js_id(range, "key") else { return .None }
+    let .Some(map) = content.get("entityMap") else { return .None }
+    if map.is_object() {
+        let .Some(e) = js_obj(map, key) else { return .None }
+        if !entity_is(e, "LINK") { return .None }
+        return js_sub_str(e, "data", "url")
+    }
+    let it: std.json.DocElems = map.elems()
+    while it.next(map) is .Some(entry) {
+        if (js_id(entry, "key") ?? "") == key {
+            let .Some(e) = js_obj(entry, "value") else { return .None }
+            if !entity_is(e, "LINK") { return .None }
+            return js_sub_str(e, "data", "url")
+        }
+    }
+    .None
+}
+
+priv fn entity_is(e: std.json.DocNode, kind: str) -> bool {
+    js_text(e, "type").eq_ignore_ascii_case(kind)
+}
+
+priv fn render_blocks(a: std.json.DocNode, content: std.json.DocNode) -> str {
+    let .Some(blocks) = content.get("blocks") else { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let numbers: [u64; 8] = [0u64; 8]
+    let prev: BlockKind = .Start
+    let it: std.json.DocElems = blocks.elems()
+    while it.next(blocks) is .Some(block) {
+        let kind: str = js_str(block, "type") ?? "unstyled"
+        if kind == "code-block" {
+            // Consecutive code blocks are the lines of one listing.
+            if prev is .Code { out.push_str("\n") } else {
+                begin_block(mut out, prev)
+                out.push_str("```\n")
+            }
+            out.push_str(js_text(block, "text"))
+            prev = .Code
+            numbers = [0u64; 8]
+            continue
+        }
+        let ordered: bool = kind == "ordered-list-item"
+        let is_list: bool = ordered || kind == "unordered-list-item"
+        let body: str = if kind == "atomic" { render_atomic(a, content, block) } else { render_inline(content, block) }
+        if body.trim().is_empty() { continue }
+        if is_list && prev is .List { out.push_str("\n") } else { begin_block(mut out, prev) }
+        if is_list {
+            let depth: u64 = std.num.min<u64>(js_count(block, "depth") ?? 0, MAX_LIST_DEPTH)
+            for d in depth + 1..8u64 { numbers[d] = 0 }
+            for _ in 0..depth { out.push_str("   ") }
+            if ordered {
+                numbers[depth] += 1
+                out.push_u64(numbers[depth])
+                out.push_str(". ")
+            } else {
+                numbers[depth] = 0
+                out.push_str("- ")
+            }
+            out.push_str(body)
+            prev = .List
+        } else {
+            numbers = [0u64; 8]
+            push_block(mut out, kind, body)
+            prev = .Text
+        }
+    }
+    if prev is .Code { out.push_str("\n```") }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Closes an open code fence and separates the next block with a blank line.
+priv fn begin_block(mut out: std.bytes.Bytes, prev: BlockKind) {
+    match prev {
+        .Start => {},
+        .Code => out.push_str("\n```\n\n"),
+        .Text | .List => out.push_str("\n\n"),
+    }
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, kind: str, body: str) {
+    if kind == "blockquote" {
+        out.push_str("> ")
+        out.push_str(body.replace("\n", "\n> "))
+        return
+    }
+    let mark: str = if kind == "header-one" { "# " }
+        else if kind == "header-two" { "## " }
+        else if kind == "header-three" { "### " }
+        else if kind == "header-four" { "#### " }
+        else if kind == "header-five" { "##### " }
+        else if kind == "header-six" { "###### " }
+        else { "" }
+    out.push_str(mark)
+    // A heading ends at the first newline.
+    if mark.is_empty() { out.push_str(body) } else { out.push_str(body.replace("\n", " ")) }
+}
+
+/// The media, posts, dividers and Markdown that an `atomic` block embeds.
+priv fn render_atomic(a: std.json.DocNode, content: std.json.DocNode, block: std.json.DocNode) -> str {
+    let parts: Vec<str> = []
+    let .Some(ranges) = block.get("entityRanges") else { return "" }
+    let it: std.json.DocElems = ranges.elems()
+    while it.next(ranges) is .Some(r) {
+        render_atomic_range(a, content, r, mut parts)
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn push_entity_media(a: std.json.DocNode, data: std.json.DocNode, mut parts: Vec<str>) {
+    let caption: str = js_first_str(data, ["caption", "alt", "alt_text", "altText"]) ?? ""
+    let label: str = escape_label(caption.trim())
+    let found: u64 = parts.len()
+    if data.get("mediaItems") is .Some(items) {
+        let it: std.json.DocElems = items.elems()
+        while it.next(items) is .Some(item) {
+            let .Some(id) = js_id(item, "mediaId") else { continue }
+            let md: str = article_media_markdown(a, id, label)
+            if !md.is_empty() { parts.push(move md) }
+        }
+    }
+    if parts.len() > found { return }
+    // Older articles put the image address on the entity itself.
+    let inline_url: Option<str> = js_first_str(data, ["original_img_url", "media_url_https", "src", "url"])
+    let md: str = media_markdown(label, inline_url, .None)
+    if !md.is_empty() { parts.push(move md) }
+}
+
+/// `![label](image)`, wrapped in a link to the video when there is one.
+priv fn media_markdown(label: str, image: Option<str>, video: Option<str>) -> str {
+    let out: str = ""
+    if image is .Some(url) { out = "![$label](${escape_url(url)})" }
+    let .Some(mp4) = video else { return out }
+    if out.is_empty() { out = if label.is_empty() { "Video" } else { label.clone() } }
+    "[$out](${escape_url(mp4)})"
+}
+
+priv fn escape_label(s: str) -> str {
+    s.replace("[", "\\[").replace("]", "\\]")
+}
+
+priv fn escape_url(url: str) -> str {
+    url.trim().replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+}
+
+/// A half-open range of code points.
+@derive(Copy)
+priv struct TextRange {
+    pub from: u64
+    pub to: u64
+}
+
+/// Reads `offset` / `length` against a text of `count` code points and `units` UTF-16 units.
+///
+/// X counts code points, except that a style over a whole block may be measured in UTF-16 units.
+/// A range that fits neither is dropped, so a bad link never covers unrelated text.
+priv fn draft_range(r: std.json.DocNode, count: u64, units: u64) -> Option<TextRange> {
+    let from: u64 = js_count(r, "offset")?
+    let len: u64 = js_count(r, "length")?
+    if len == 0 || from >= count { return .None }
+    if len <= count - from { return .Some(TextRange { from: from, to: from + len }) }
+    if from == 0 && len == units { return .Some(TextRange { from: 0, to: count }) }
+    .None
+}
+
+priv fn style_bit(name: str) -> u8 {
+    if name.eq_ignore_ascii_case("bold") { return STYLE_BOLD }
+    if name.eq_ignore_ascii_case("italic") { return STYLE_ITALIC }
+    if name.eq_ignore_ascii_case("strikethrough") { return STYLE_STRIKE }
+    if name.eq_ignore_ascii_case("code") { return STYLE_CODE }
+    0
+}
+
+/// A text block with its links and inline styles. Styles may nest and overlap.
+priv fn render_inline(content: std.json.DocNode, block: std.json.DocNode) -> str {
+    let text: str = js_text(block, "text")
+    if text.is_empty() || !has_ranges(block) { return text }
+
+    // Byte offset of every code point, then the text length.
+    let b: [u8] = text
+    let at: Vec<u64> = Vec.with_capacity<u64>(b.len() + 1)
+    let units: u64 = 0
+    for i in 0..b.len() {
+        if (b[i] & 192) != 128 {
+            at.push(i)
+            units += if b[i] >= 240 { 2 } else { 1 }
+        }
+    }
+    let count: u64 = at.len()
+    at.push(b.len())
+
+    let styles: Vec<u8> = Vec.zeroed_u8(count)
+    if block.get("inlineStyleRanges") is .Some(ranges) {
+        let it: std.json.DocElems = ranges.elems()
+        while it.next(ranges) is .Some(r) {
+            let bit: u8 = style_bit(js_text(r, "style"))
+            if bit == 0 { continue }
+            let .Some(span) = draft_range(r, count, units) else { continue }
+            for i in span.from..span.to { styles[i] = styles[i] | bit }
+        }
+    }
+
+    // Per code point: 0 for plain text, else 1 + the index into `urls`.
+    let link_of: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count { link_of.push(0) }
+    let urls: Vec<str> = []
+    if block.get("entityRanges") is .Some(ranges) {
+        let it: std.json.DocElems = ranges.elems()
+        while it.next(ranges) is .Some(r) {
+            let .Some(url) = range_link_url(content, r) else { continue }
+            let .Some(span) = draft_range(r, count, 0) else { continue }
+            urls.push(escape_url(url))
+            for i in span.from..span.to { link_of[i] = urls.len() }
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    while i < count {
+        let link: u64 = link_of[i]
+        let link_end: u64 = i
+        while link_end < count && link_of[link_end] == link { link_end += 1 }
+        if link > 0 { out.push_str("[") }
+        while i < link_end {
+            let style: u8 = styles[i]
+            let end: u64 = i
+            while end < link_end && styles[end] == style { end += 1 }
+            let run: str = text[at[i]..at[end]].clone()
+            push_styled(mut out, if link > 0 { escape_label(run) } else { run }, style)
+            i = end
+        }
+        if link > 0 {
+            out.push_str("](")
+            out.push_str(urls[link - 1])
+            out.push_str(")")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn has_ranges(block: std.json.DocNode) -> bool {
+    if block.get("inlineStyleRanges") is .Some(r) && r.len() > 0 { return true }
+    block.get("entityRanges") is .Some(r) && r.len() > 0
+}
+
+/// Appends `run` between its style markers, keeping edge whitespace outside them: Markdown does
+/// not read `**bold **` as bold.
+priv fn push_styled(mut out: std.bytes.Bytes, run: str, style: u8) {
+    let core: str = run.trim()
+    if style == 0 || core.is_empty() {
+        out.push_str(run)
+        return
+    }
+    let lead: u64 = run.len() - run.trim_start().len()
+    out.push_str(run[0..lead])
+    push_marks(mut out, style, false)
+    out.push_str(core)
+    push_marks(mut out, style, true)
+    out.push_str(run[lead + core.len()..run.len()])
+}
+
+priv fn push_marks(mut out: std.bytes.Bytes, style: u8, closing: bool) {
+    let marks: [str; 4] = ["**", "*", "~~", "`"]
+    for k in 0u64..4u64 {
+        let j: u64 = if closing { 3 - k } else { k }
+        if (style >> j.to_u8()) & 1 == 1 { out.push_str(marks[j]) }
+    }
+}

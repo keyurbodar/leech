@@ -1,0 +1,171 @@
+/// Tests for `leech.config_store` on an in-memory filesystem and environment.
+namespace leech.config_store
+
+priv const T_COOKIES: str = "# my accounts\n[[accounts]]\nid = \"main\" # primary\nauth_token = \"tok1\"\nct0 = \"old1\" # rotates\ntasks = [\"read\"]\nlabels = [\"live\"]\n\n[[accounts]]\nid = \"alt\"\nauth_token = \"tok2\"\nct0 = \"old2\"\n"
+
+priv fn t_write(path: str, text: str) -> () needs { std.sys.Fs } fails { ConfigError } {
+    write_file(path, text)?
+}
+
+test "defaults match the documented configuration" {
+    let c = default_config()
+    assert c.general.default_format == "markdown"
+    assert c.fallback.order == ["cache", "guest", "pool", "fxtwitter"]
+    assert c.hydration.max_quote_depth == 3
+    assert c.cache.immutable_post_ttl_sec == 604800
+    assert c.pool.max_concurrency == 16
+    assert c.mcp.http_listen == "127.0.0.1:8787"
+    assert c.schedules.len() == 0
+}
+
+test "expand_tilde uses HOME for ~ and ~/ only" {
+    provide { std.sys.Env.Test } {
+        assert expand_tilde("~/x") == "~/x"
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert expand_tilde("~") == "/home/me"
+        assert expand_tilde("~/a/b") == "/home/me/a/b"
+        assert expand_tilde("~other/a") == "~other/a"
+        assert expand_tilde("/abs/~") == "/abs/~"
+    }
+}
+
+test "config path order is argument, then LEECH_CONFIG, then the home default" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert load_config(.None)? == default_config()
+        assert load_config(Option.Some("/missing.toml"))? == default_config()
+        t_write("/home/me/.config/leech/config.toml", "[general]\ndefault_format = \"home\"\n")?
+        assert load_config(.None)?.general.default_format == "home"
+        t_write("/env.toml", "[general]\ndefault_format = \"env\"\n")?
+        std.sys.Env.Test.set("LEECH_CONFIG", "/env.toml")
+        assert load_config(.None)?.general.default_format == "env"
+        t_write("/arg.toml", "[general]\ndefault_format = \"arg\"\n")?
+        assert load_config(Option.Some("/arg.toml"))?.general.default_format == "arg"
+    }
+}
+
+test "a partial config keeps defaults and reads schedules" {
+    let c = parse_config("[pool]\nmax_concurrency = 4\n\n[[schedules]]\nname = \"ai_watch\"\ncron = \"*/15 * * * *\"\ntargets = [\"karpathy\", \"sama\"]\n", "t")?
+    assert c.pool.max_concurrency == 4
+    assert c.pool.hedge_delay_ms == 600
+    assert c.schedules == [ScheduleConfig {
+        name: "ai_watch",
+        cron: "*/15 * * * *",
+        strategy: "search_multiplex",
+        targets: ["karpathy", "sama"],
+        script: .None,
+        emit_mcp_event: true,
+    }]
+}
+
+test "bad config values fail naming the key" {
+    assert (try parse_config("[pool]\nmax_concurrency = \"4\"\n", "t")) is .Err(.Invalid { key, .. }) && key == "pool.max_concurrency"
+    assert (try parse_config("[cache]\ntimeline_ttl_sec = -1\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("[pool]\nmax_concurrency = 4294967296\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("pool = 3\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("[fallback]\norder = [1]\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("[[schedules]]\nname = \"x\"\n", "t")) is .Err(.Invalid { key, .. }) && key == "schedules[0].cron"
+    assert (try parse_config("not toml", "t")) is .Err(.Parse { .. })
+}
+
+priv fn t_config_round_trips(cfg: LeechConfig) -> bool fails { ConfigError } {
+    parse_config(render_config(cfg), "t")? == cfg
+}
+
+test "property: any config survives a TOML round trip" {
+    verify.property(name: "config_round_trip", seed: 7201, trials: 150) { mut t =>
+        let cfg = default_config()
+        cfg.general.db_path = std.draw.utf8_str(mut t, 24)
+        cfg.general.default_format = std.draw.ascii_str(mut t, 12)
+        cfg.fallback.allow_multi_client_buckets = t.bool()
+        cfg.fallback.order = []
+        for _ in 0u64..t.pick(4) { cfg.fallback.order.push(std.draw.utf8_str(mut t, 8)) }
+        cfg.hydration.max_quote_depth = t.uint_span(0, 4294967295).to_u32()
+        cfg.cache.timeline_ttl_sec = t.uint_span(0, 9223372036854775807)
+        cfg.pool.stale_while_revalidate = t.bool()
+        for i in 0u64..t.pick(3) {
+            let script = std.draw.utf8_str(mut t, 8)
+            cfg.schedules.push(ScheduleConfig {
+                name: "s$i",
+                cron: "*/${1 + t.pick(59)} * * * *",
+                strategy: std.draw.ascii_str(mut t, 8),
+                targets: [std.draw.utf8_str(mut t, 8)],
+                script: if script.len() > 0 { Option.Some(script) } else { Option.None },
+                emit_mcp_event: t.bool(),
+            })
+        }
+        t_config_round_trips(cfg) ?? false
+    }
+}
+
+test "cookies load with default tasks, and only a named file must exist" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert load_cookies(.None)?.len() == 0
+        assert (try load_cookies(Option.Some("/nope.toml"))) is .Err(.Io { .. })
+        t_write("/c.toml", T_COOKIES)?
+        std.sys.Env.Test.set("LEECH_COOKIES", "/c.toml")
+        let accounts = load_cookies(.None)?
+        assert accounts.len() == 2
+        assert accounts[0] == leech.model.CookieAccount { id: "main", auth_token: "tok1", ct0: "old1", tasks: ["read"], labels: ["live"] }
+        assert accounts[1].tasks == ["read", "bulk"]
+        assert accounts[1].labels.len() == 0
+    }
+}
+
+test "cookie errors name the field and never show a token" {
+    let missing = try parse_cookies("[[accounts]]\nid = \"a\"\nauth_token = \"SECRET\"\n", "t")
+    assert missing is .Err(.Invalid { key, .. }) && key == "accounts[0].ct0"
+    if missing is .Err(e) { assert !"$e".contains("SECRET") }
+    let twice = "[[accounts]]\nid = \"a\"\nauth_token = \"x\"\nct0 = \"y\"\n"
+    assert (try parse_cookies("$twice$twice", "t")) is .Err(.Invalid { key, .. }) && key == "accounts[1].id"
+}
+
+test "updating ct0 changes only that value" {
+    provide { std.sys.MemFs } {
+        t_write("/c.toml", T_COOKIES)?
+        update_cookie_ct0("/c.toml", "main", "new1")?
+        assert read_file("/c.toml")? == T_COOKIES.replace("old1", "new1")
+        update_cookie_ct0("/c.toml", "alt", "new2")?
+        assert read_file("/c.toml")? == T_COOKIES.replace("old1", "new1").replace("old2", "new2")
+        assert (try update_cookie_ct0("/c.toml", "ghost", "x")) is .Err(.AccountNotFound { .. })
+        assert (try update_cookie_ct0("/c.toml", "main", "")) is .Err(.Invalid { .. })
+    }
+}
+
+test "JSON import maps allowed_tasks and writes nothing when invalid" {
+    provide { std.sys.MemFs } {
+        t_write("/in.json", "[{\"id\":\"a\",\"auth_token\":\"t\",\"ct0\":\"c\",\"allowed_tasks\":[\"bulk\"],\"labels\":[\"x\"]},{\"id\":\"b\",\"auth_token\":\"t2\",\"ct0\":\"c2\"}]")?
+        assert import_cookies_json("/in.json", "/out/cookies.toml")? == 2
+        let accounts = parse_cookies(read_file("/out/cookies.toml")?, "t")?
+        assert accounts[0].tasks == ["bulk"]
+        assert accounts[0].labels == ["x"]
+        assert accounts[1].tasks == ["read", "bulk"]
+
+        t_write("/bad.json", "[{\"id\":\"a\",\"auth_token\":\"\",\"ct0\":\"c\"}]")?
+        assert (try import_cookies_json("/bad.json", "/none.toml")) is .Err(.Invalid { .. })
+        t_write("/bad.json", "{")?
+        assert (try import_cookies_json("/bad.json", "/none.toml")) is .Err(.Parse { .. })
+        assert !std.sys.Fs.exists("/none.toml")?
+    }
+}
+
+priv fn t_cookies_round_trip(accounts: Vec<leech.model.CookieAccount>) -> bool fails { ConfigError } {
+    parse_cookies(render_cookies(accounts), "t")? == accounts
+}
+
+test "property: any cookie list survives a TOML round trip" {
+    verify.property(name: "cookies_round_trip", seed: 7202, trials: 150) { mut t =>
+        let accounts: Vec<leech.model.CookieAccount> = []
+        for i in 0u64..t.pick(5) {
+            accounts.push(leech.model.CookieAccount {
+                id: "$i-${std.draw.utf8_str(mut t, 8)}",
+                auth_token: "t${std.draw.utf8_str(mut t, 16)}",
+                ct0: "c${std.draw.ascii_str(mut t, 16)}",
+                tasks: [std.draw.ascii_str(mut t, 6)],
+                labels: [],
+            })
+        }
+        t_cookies_round_trip(accounts) ?? false
+    }
+}

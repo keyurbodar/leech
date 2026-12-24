@@ -1,0 +1,329 @@
+/// Tests for `leech.store` over in-memory databases, plus one file-backed reopen on `MemFs`.
+namespace leech.store
+
+priv fn t_post(id: str, handle: str, text: str, epoch: i64, fetched_at_ns: i64) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "a1",
+        author_handle: handle.clone(),
+        author_name: "Name",
+        text: text.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        created_at_epoch: epoch,
+        lang: Option.Some("en"),
+        conversation_id: id.clone(),
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: leech.model.PostStatus.Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "guest",
+        fetched_at_ns,
+    }
+}
+
+priv fn t_user(id: str, handle: str, fetched_at_ns: i64) -> leech.model.User {
+    leech.model.User {
+        id: id.clone(),
+        handle: handle.clone(),
+        name: "Name",
+        bio: "",
+        avatar_url: .None,
+        banner_url: .None,
+        location: .None,
+        website: .None,
+        verified: true,
+        followers_count: 1,
+        following_count: 2,
+        posts_count: 3,
+        created_at: "2020-01-01T00:00:00Z",
+        fetched_at_ns,
+    }
+}
+
+priv fn t_cursor(newest: Option<str>, oldest: Option<str>, synced: i64) -> SyncCursor {
+    SyncCursor {
+        target: "user:karpathy",
+        top_cursor: Option.Some("top-$synced"),
+        bottom_cursor: .None,
+        newest_id: newest.clone(),
+        oldest_id: oldest.clone(),
+        last_synced_ns: synced,
+    }
+}
+
+priv fn t_ids(posts: Vec<leech.model.Post>) -> str {
+    let out: str = ""
+    for p in posts {
+        if out.len() > 0 { out.push(",") }
+        out.push(p.id)
+    }
+    out
+}
+
+test "posts round-trip whole and honour the age limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        let p = t_post("100", "Karpathy", "hello \"world\" \n é", 10, 1000)
+        p.article = Option.Some(leech.model.Article {
+            id: "9",
+            title: "Title",
+            preview_text: "pre",
+            markdown: "# Body",
+            cover_image_url: .None,
+            is_full_content: true,
+        })
+        p.status = leech.model.PostStatus.Unavailable { reason: "protected" }
+        upsert_posts_batch(mut s, [p.clone()])?
+
+        assert get_post(mut s, "100", 50, 1050)? == Option.Some(p.clone())
+        assert get_post(mut s, "100", 49, 1050)? is .None
+        assert get_post(mut s, "100", -1, 999999)? is .Some
+        assert get_post(mut s, "101", -1, 1050)? is .None
+    }
+}
+
+test "a stale copy never replaces a fresher post" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        upsert_posts_batch(mut s, [t_post("1", "a", "new", 1, 200)])?
+        upsert_posts_batch(mut s, [t_post("1", "a", "old", 1, 100)])?
+        let .Some(got) = get_post(mut s, "1", -1, 0)? else {
+            assert false
+            return
+        }
+        assert got.text == "new"
+        assert search_fts(mut s, "old", 10)?.len() == 0
+    }
+}
+
+test "get_posts_by_ids keeps the asked order and drops misses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        upsert_posts_batch(mut s, [t_post("1", "a", "x", 1, 1), t_post("2", "a", "y", 2, 1), t_post("3", "a", "z", 3, 1)])?
+        assert t_ids(get_posts_by_ids(mut s, ["3", "nope", "1"])?) == "3,1"
+        assert get_posts_by_ids(mut s, [])?.len() == 0
+    }
+}
+
+test "search ranks newest first, limits, and matches terms, phrases, prefixes and articles" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        let long = t_post("3", "sama", "link", 30, 1)
+        long.article = Option.Some(leech.model.Article {
+            id: "3",
+            title: "Scaling",
+            preview_text: "",
+            markdown: "transformer internals",
+            cover_image_url: .None,
+            is_full_content: true,
+        })
+        upsert_posts_batch(mut s, [
+            t_post("1", "karpathy", "training a tiny transformer", 10, 1),
+            t_post("2", "karpathy", "tiny model training", 20, 1),
+            long,
+        ])?
+        assert t_ids(search_fts(mut s, "transformer", 10)?) == "3,1"
+        assert t_ids(search_fts(mut s, "tiny training", 10)?) == "2,1"
+        assert t_ids(search_fts(mut s, "tiny training", 1)?) == "2"
+        assert t_ids(search_fts(mut s, "\"tiny transformer\"", 10)?) == "1"
+        assert t_ids(search_fts(mut s, "transf*", 10)?) == "3,1"
+        assert t_ids(search_fts(mut s, "KARPATHY", 10)?) == "2,1"
+    }
+}
+
+test "editing a post reindexes it and a metrics refresh keeps it searchable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        upsert_posts_batch(mut s, [t_post("1", "a", "alpha", 1, 1)])?
+        let liked = t_post("1", "a", "alpha", 1, 2)
+        liked.metrics.likes = 99
+        upsert_posts_batch(mut s, [liked])?
+        let hits = search_fts(mut s, "alpha", 10)?
+        assert hits.len() == 1
+        assert hits[0].metrics.likes == 99
+        upsert_posts_batch(mut s, [t_post("1", "a", "beta", 1, 3)])?
+        assert search_fts(mut s, "alpha", 10)?.len() == 0
+        assert search_fts(mut s, "beta", 10)?.len() == 1
+    }
+}
+
+test "query text becomes quoted terms" {
+    assert fts_match_expr("a  b") == "\"a\" \"b\""
+    assert fts_match_expr("foo*") == "\"foo\"*"
+    assert fts_match_expr("\"a b\" c") == "\"a b\" \"c\""
+    assert fts_match_expr("\"open") == "\"open\""
+    assert fts_match_expr("x OR y") == "\"x\" \"OR\" \"y\""
+    assert fts_match_expr(" \"\" * \t") == ""
+}
+
+priv fn t_search_survives(query: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    upsert_posts_batch(mut s, [t_post("1", "a", "alpha", 1, 1)])?
+    let _ = search_fts(mut s, query, 5)?
+    true
+}
+
+test "property: any query text is searchable without an SQL error" {
+    verify.property(name: "fts_any_query", seed: 7101, trials: 60) { mut t =>
+        let query = std.draw.utf8_str(mut t, 40)
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { t_search_survives(query) ?? false }
+    }
+}
+
+test "property: a post is found by any word it contains" {
+    verify.property(name: "fts_finds_words", seed: 7102, trials: 40) { mut t =>
+        let words: Vec<str> = []
+        for i in 0u64..(1 + t.pick(8)) { words.push("w${t.pick(1000)}q$i") }
+        let text: str = ""
+        for w in words {
+            text.push(w)
+            text.push(" ")
+        }
+        let pick = t.pick(words.len())
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { t_finds_word(text, words[pick]) ?? false }
+    }
+}
+
+priv fn t_finds_word(text: str, word: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    upsert_posts_batch(mut s, [t_post("1", "a", text, 1, 1), t_post("2", "a", "unrelated", 2, 1)])?
+    t_ids(search_fts(mut s, word, 10)?) == "1"
+}
+
+test "users are found by id and by handle in any case" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        upsert_users_batch(mut s, [t_user("1", "Karpathy", 100), t_user("2", "sama", 100)])?
+        assert get_user_by_handle(mut s, "@KARPATHY", 10, 110)? == Option.Some(t_user("1", "Karpathy", 100))
+        assert get_user_by_handle(mut s, "karpathy", 9, 110)? is .None
+        assert get_user_by_id(mut s, "2", -1, 0)? == Option.Some(t_user("2", "sama", 100))
+        // The handle moves to another account: the latest owner wins.
+        upsert_users_batch(mut s, [t_user("3", "karpathy", 200)])?
+        let .Some(owner) = get_user_by_handle(mut s, "karpathy", -1, 0)? else {
+            assert false
+            return
+        }
+        assert owner.id == "3"
+        // Older copies are ignored.
+        upsert_users_batch(mut s, [t_user("3", "renamed", 150)])?
+        assert get_user_by_handle(mut s, "renamed", -1, 0)? is .None
+    }
+}
+
+test "snowflake ids order by value across widths" {
+    assert snowflake_cmp("99", "100") is .Less
+    assert snowflake_cmp("200", "100") is .Greater
+    assert snowflake_cmp("1850000000000000001", "1850000000000000001") is .Equal
+}
+
+test "sync watermarks survive out-of-order and partial syncs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        assert get_sync_cursor(mut s, "user:karpathy")? is .None
+        upsert_sync_cursor(mut s, t_cursor(Option.Some("500"), Option.Some("400"), 50))?
+        upsert_sync_cursor(mut s, t_cursor(Option.Some("99"), Option.Some("1000"), 40))?
+        upsert_sync_cursor(mut s, t_cursor(.None, .None, 45))?
+        let .Some(c) = get_sync_cursor(mut s, "user:karpathy")? else {
+            assert false
+            return
+        }
+        assert c.newest_id == Option.Some("500")
+        assert c.oldest_id == Option.Some("400")
+        assert c.last_synced_ns == 50
+        assert c.top_cursor == Option.Some("top-45")
+    }
+}
+
+priv fn t_watermark_trial(ids: Vec<u64>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let s = open_memory()?
+    defer close(move s)
+    let hi: u64 = 0
+    let lo: u64 = std.u64.MAX
+    for id in ids {
+        if id > hi { hi = id }
+        if id < lo { lo = id }
+        upsert_sync_cursor(mut s, t_cursor(Option.Some("$id"), Option.Some("$id"), 1))?
+        let .Some(c) = get_sync_cursor(mut s, "user:karpathy")? else { return false }
+        if c.newest_id != Option.Some("$hi") || c.oldest_id != Option.Some("$lo") { return false }
+    }
+    true
+}
+
+test "property: watermarks always equal the running max and min id" {
+    verify.property(name: "watermark_monotonic", seed: 7103, trials: 40) { mut t =>
+        let ids: Vec<u64> = []
+        for _ in 0u64..(1 + t.pick(12)) { ids.push(t.uint_span(1, 2000000000000000000)) }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { t_watermark_trial(ids) ?? false }
+    }
+}
+
+test "health, quota, registry and kv rows round-trip and replace by key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+        let health = CookieHealthRow { id: "main", state: "degraded", reason: "429", consecutive_errors: 3, backoff_until_ns: 77, updated_at_ns: 70 }
+        save_cookie_health(mut s, health)?
+        health.state = "healthy"
+        save_cookie_health(mut s, health)?
+        assert load_cookie_health(mut s)? == [health]
+
+        let quota = BucketQuotaRow { account_id: "main", bucket: "web:UserTweets", limit_val: 50, remaining: 49, reset_epoch: 900, parked_until_ns: 0, ewma_ms: 120 }
+        let other = BucketQuotaRow { account_id: "main", bucket: "web:SearchTimeline", limit_val: 50, remaining: 1, reset_epoch: 900, parked_until_ns: 5, ewma_ms: 90 }
+        save_bucket_quota(mut s, quota)?
+        save_bucket_quota(mut s, other)?
+        quota.remaining = 48
+        save_bucket_quota(mut s, quota)?
+        assert load_bucket_quotas(mut s)? == [other, quota]
+
+        let entry = RegistryEntry { op_name: "UserTweets", query_id: "q1", method: "GET", features_json: "{}", field_toggles_json: "{}", etag: "e", fetched_at_ns: 5 }
+        upsert_registry_entries(mut s, [entry.clone()])?
+        assert get_registry_entry(mut s, "UserTweets")? == Option.Some(entry)
+        assert get_registry_entry(mut s, "Nope")? is .None
+
+        assert get_kv(mut s, "k")? is .None
+        set_kv(mut s, "k", "v1")?
+        set_kv(mut s, "k", "v2")?
+        assert get_kv(mut s, "k")? == Option.Some("v2")
+
+        upsert_posts_batch(mut s, [t_post("1", "a", "x", 1, 1), t_post("2", "a", "y", 2, 1)])?
+        upsert_users_batch(mut s, [t_user("1", "a", 1)])?
+        let (posts, users, ops) = stats(mut s)?
+        assert posts == 2
+        assert users == 1
+        assert ops == 1
+    }
+}
+
+test "a file database keeps its rows and search index across reopen" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let s = open("/data/leech/leech.db")?
+            defer close(move s)
+            upsert_posts_batch(mut s, [t_post("1", "a", "persistent words", 1, 1)])?
+        }
+        let again = open("/data/leech/leech.db")?
+        defer close(move again)
+        assert t_ids(search_fts(mut again, "persistent", 10)?) == "1"
+    }
+}

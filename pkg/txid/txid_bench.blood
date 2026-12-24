@@ -1,0 +1,35 @@
+namespace leech.txid
+
+priv fn bench_generator() -> TxIdGenerator {
+    let g: TxIdGenerator = TxIdGenerator.new()
+    g.state = .Some(TxIdState {
+        created_at: 0,
+        key: "c6qcE4yk2MCpH+GDPsgeDYQSKEpOvePvmSvmH/mmErNAOL/Sx6eaiYVSyBqEhrAk",
+        animation_key: "29ed30100100",
+        asset_url: "",
+    })
+    g.key_bytes = Vec.filled<u8>(48, 0x5a)
+    g
+}
+
+/// One signature: a short SHA-256, a 71-byte XOR and base64.
+pub fn bench_txid_generate(mut b: std.perf.Bencher) -> u64 {
+    let g: TxIdGenerator = bench_generator()
+    let total: u64 = 0
+    while b.step() {
+        let id: str = generate(mut g, "GET", "/i/api/graphql/E3opETHurmVJflFsUBVuUQ/UserTweets", 1_766_570_000) ?? ""
+        total += id.len()
+    }
+    total
+}
+
+/// The Bezier search and hexadecimal printing done once per bootstrap.
+pub fn bench_txid_animate(mut b: std.perf.Bencher) -> u64 {
+    let row: Vec<f64> = [89.0, 46.0, 117.0, 125.0, 33.0, 73.0, 155.0, 243.0, 124.0, 58.0, 15.0]
+    let total: u64 = 0
+    while b.step() {
+        let key: str = animate(row, 0.0732421875) ?? ""
+        total += key.len()
+    }
+    total
+}

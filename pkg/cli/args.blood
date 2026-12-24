@@ -1,0 +1,183 @@
+/// The command line, as types. `std.cli` derives the parser and `--help` from them.
+namespace leech.cli
+
+/// How results are printed.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum OutputFormat {
+    Markdown,
+    Json,
+    Ndjson,
+    Compact,
+}
+
+/// Ranking for `leech search`.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum SearchMode {
+    Latest,
+    Top,
+    Media,
+}
+
+/// The mode name the engine takes.
+pub fn SearchMode.engine_name(m: SearchMode) -> str {
+    match m {
+        .Latest => "latest",
+        .Top => "top",
+        .Media => "media",
+    }
+}
+
+/// Which transport `leech mcp` serves.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum TransportKind {
+    Stdio,
+    Http,
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum CacheVerb {
+    /// Full-text search over cached posts. Uses no quota.
+    Search {
+        @cli.Command(positional: true, help: "Words to find")
+        query: str,
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+    },
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum CookiesVerb {
+    /// Convert a cookies.json export into the cookies TOML file.
+    Import {
+        @cli.Command(positional: true, help: "Path to cookies.json")
+        json_path: str,
+    },
+    /// Show the last known health of each account.
+    Status,
+    /// Make one request with each account and report which still work.
+    Check,
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum RegistryVerb {
+    /// Refresh the GraphQL operation registry.
+    Sync,
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum ScheduleVerb {
+    /// List configured schedules.
+    List,
+    /// Run one schedule now.
+    Run {
+        @cli.Command(positional: true, help: "Schedule name")
+        name: str,
+    },
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum Verb {
+    /// Fetch posts by ID or URL.
+    Post {
+        @cli.Command(positional: true, help: "Post IDs or URLs")
+        targets: Vec<str>,
+    },
+    /// Fetch the thread around a post.
+    Thread {
+        @cli.Command(positional: true, help: "Post ID or URL")
+        target: str,
+        @cli.Command(help: "Include replies from other people")
+        with_replies: bool,
+    },
+    /// Print the full article attached to a post.
+    Article {
+        @cli.Command(positional: true, help: "Post ID or URL")
+        target: str,
+    },
+    /// Fetch recent posts from feeds: @handle, list:<id>, home or bookmarks.
+    Posts {
+        @cli.Command(positional: true, help: "@handle, user:<id>, list:<id>, home or bookmarks")
+        targets: Vec<str>,
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+        @cli.Command(help: "next_cursor from an earlier result")
+        cursor: Option<str>,
+    },
+    /// Fetch profiles.
+    User {
+        @cli.Command(positional: true, help: "@handles or user IDs")
+        targets: Vec<str>,
+    },
+    /// Fetch recent posts from a list.
+    List {
+        @cli.Command(positional: true, help: "List ID or URL")
+        list_id: str,
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+        @cli.Command(help: "next_cursor from an earlier result")
+        cursor: Option<str>,
+    },
+    /// Search X.
+    Search {
+        @cli.Command(positional: true, help: "Search query")
+        query: str,
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+        @cli.Command(default: "latest", help: "Ranking")
+        mode: SearchMode,
+        @cli.Command(help: "next_cursor from an earlier result")
+        cursor: Option<str>,
+    },
+    /// Fetch the home timeline.
+    Home {
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+        @cli.Command(help: "Newest first (already the only ranking leech reads)")
+        latest: bool,
+    },
+    /// Fetch bookmarks.
+    Bookmarks {
+        @cli.Command(short: "n", default: "20", help: "Posts to print")
+        limit: u64,
+    },
+    /// Query the local cache.
+    Cache { verb: CacheVerb },
+    /// Manage account cookies.
+    Cookies { verb: CookiesVerb },
+    /// Manage the GraphQL operation registry.
+    Registry { verb: RegistryVerb },
+    /// List or run schedules.
+    Schedule { verb: ScheduleVerb },
+    /// Run schedules until interrupted.
+    Daemon,
+    /// Serve MCP.
+    Mcp {
+        @cli.Command(help: "Transport (default: from the config file)")
+        transport: Option<TransportKind>,
+        @cli.Command(value_name: "ADDR", help: "HTTP listen address (default: from the config file)")
+        listen: Option<str>,
+    },
+}
+
+/// Options that every command accepts, before or after its name.
+@derive(cli.Command, Eq, Show)
+pub struct GlobalArgs {
+    @cli.Command(help: "Output format (default: from the config file)")
+    pub format: Option<OutputFormat>
+    @cli.Command(value_name: "PATH", help: "Config file")
+    pub config: Option<str>
+    @cli.Command(value_name: "PATH", help: "Cookies file")
+    pub cookies: Option<str>
+    @cli.Command(help: "Skip the cache")
+    pub fresh: bool
+    @cli.Command(value_name: "N", help: "Most API calls this command may make")
+    pub budget: Option<u32>
+}
+
+/// Reads X from the terminal, and serves it to agents over MCP.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "leech", about: "Fast, quota-aware X reader and MCP server", version: "0.1.0")
+pub struct LeechArgs {
+    pub global: GlobalArgs
+    pub verb: Verb
+}

@@ -1,0 +1,212 @@
+/// Command-line parsing and output format tests.
+namespace leech.cli
+
+priv fn parsed(line: str) -> LeechArgs fails { cli.Usage } { cli.parse<LeechArgs>(line.split(" "))? }
+
+priv fn refused(line: str) -> bool {
+    try {
+        let _ = parsed(line)?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+}
+
+priv fn t_post(id: str, text: str) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "a1",
+        author_handle: "alice",
+        author_name: "Alice",
+        text: text.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        created_at_epoch: 0,
+        lang: .None,
+        conversation_id: id.clone(),
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: leech.model.PostStatus.Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "guest",
+        fetched_at_ns: 0,
+    }
+}
+
+/// Two listed posts, the first quoting a third that is only context.
+priv fn t_feed() -> leech.model.FeedResult {
+    let a = t_post("1", "first\nline two")
+    a.quoted_id = .Some("9")
+    leech.model.FeedResult {
+        item_ids: ["1", "2"],
+        posts: [a, t_post("2", "second"), t_post("9", "quoted")],
+        users: [],
+        threads: [],
+        meta: leech.model.FeedMeta {
+            target: "@alice",
+            next_cursor: .Some("CUR"),
+            prev_cursor: .None,
+            newest_id: .None,
+            oldest_id: .None,
+            api_calls_used: 1,
+            cache_hits: 0,
+            source_tiers: ["guest"],
+            partial: false,
+            warning: .None,
+        },
+    }
+}
+
+test "post takes several targets" {
+    let a = parsed("post 20 21")?
+    assert a.verb == Verb.Post { targets: ["20", "21"] }
+    assert a.global.format is .None && !a.global.fresh
+}
+
+test "global options work before and after the command" {
+    let a = parsed("--format json --fresh post 20")?
+    let b = parsed("post 20 --format json --fresh")?
+    assert a == b
+    assert a.global.format == Option.Some(OutputFormat.Json)
+    assert a.global.fresh
+    assert parsed("home --budget 3")?.global.budget == Option.Some(3)
+}
+
+test "listing commands default to 20 posts" {
+    assert parsed("posts @a list:1")?.verb == Verb.Posts { targets: ["@a", "list:1"], limit: 20, cursor: .None }
+    assert parsed("list 84 -n 5 --cursor c")?.verb == Verb.List { list_id: "84", limit: 5, cursor: .Some("c") }
+    assert parsed("home --latest")?.verb == Verb.Home { limit: 20, latest: true }
+    assert parsed("bookmarks -n 3")?.verb == Verb.Bookmarks { limit: 3 }
+}
+
+test "search modes" {
+    assert parsed("search blood")?.verb == Verb.Search { query: "blood", limit: 20, mode: .Latest, cursor: .None }
+    assert parsed("search blood --mode media")?.verb == Verb.Search { query: "blood", limit: 20, mode: .Media, cursor: .None }
+    assert refused("search blood --mode loud")
+}
+
+test "nested commands" {
+    assert parsed("cache search blood -n 2")?.verb == Verb.Cache { verb: CacheVerb.Search { query: "blood", limit: 2 } }
+    assert parsed("cookies import c.json")?.verb == Verb.Cookies { verb: CookiesVerb.Import { json_path: "c.json" } }
+    assert parsed("cookies status")?.verb == Verb.Cookies { verb: .Status }
+    assert parsed("registry sync")?.verb == Verb.Registry { verb: .Sync }
+    assert parsed("schedule run ai_watch")?.verb == Verb.Schedule { verb: ScheduleVerb.Run { name: "ai_watch" } }
+    assert parsed("daemon")?.verb == Verb.Daemon
+}
+
+test "mcp transport and address are optional" {
+    assert parsed("mcp")?.verb == Verb.Mcp { transport: .None, listen: .None }
+    assert parsed("mcp --transport http --listen 127.0.0.1:9000")?.verb == Verb.Mcp { transport: .Some(.Http), listen: .Some("127.0.0.1:9000") }
+}
+
+test "unknown commands and formats are refused" {
+    assert refused("frobnicate")
+    assert refused("post 20 --format yaml")
+    assert refused("thread")
+}
+
+test "ndjson prints every post once, listed posts first" {
+    let lines: Vec<str> = format_feed(t_feed(), .Ndjson, false).trim().split("\n")
+    assert lines.len() == 3
+    assert std.json.decode<leech.model.Post>(lines[0])?.id == "1"
+    assert std.json.decode<leech.model.Post>(lines[2])?.id == "9"
+}
+
+test "json round-trips, compact or pretty" {
+    let feed = t_feed()
+    assert std.json.decode<leech.model.FeedResult>(format_feed(feed, .Json, false))? == feed
+    let pretty: str = format_feed(feed, .Json, true)
+    assert pretty.contains("\n")
+    assert std.json.decode<leech.model.FeedResult>(pretty)? == feed
+}
+
+test "compact prints one line per listed post and the cursor" {
+    let text: str = format_feed(t_feed(), .Compact, false)
+    assert text.count("\n") == 3
+    assert text.contains("1  @alice  first line two")
+    assert text.contains("next: CUR")
+    assert !text.contains("9  @alice")
+}
+
+test "markdown is the renderer MCP uses" {
+    assert format_feed(t_feed(), .Markdown, false) == leech.mcp.format_feed_markdown(t_feed())
+}
+
+test "fetched text cannot drive the terminal" {
+    assert one_line("a\x1b[31mb\r\n\tc") == "a [31mb c"
+    assert strip_controls("a\x1b[31mb\n") == "a[31mb\n"
+}
+
+test "truncation keeps characters whole" {
+    assert truncate_text("héllo", 2) == "h…"
+    assert truncate_text("hi", 2) == "hi"
+}
+
+test "counts are shortened" {
+    assert short_count(999) == "999"
+    assert short_count(1_250) == "1.2k"
+    assert short_count(5_600_000) == "5.6M"
+}
+
+test "config format names" {
+    assert format_from_name("ndjson") == OutputFormat.Ndjson
+    assert format_from_name("anything") == OutputFormat.Markdown
+}
+
+priv fn planned(line: str) -> str {
+    try {
+        let args = parsed(line)?
+        if read_plan(args.verb)? is .Some(plan) { "$plan" } else { "not a read" }
+    } catch {
+        cli.Usage { .. } => "usage",
+        CliError.BadUsage { message } => "refused: $message",
+        CliError.Failed { message } => "failed: $message",
+    }
+}
+
+test "read commands are checked before anything is opened" {
+    assert planned("post https://x.com/jack/status/20").contains("20")
+    assert planned("post").starts_with("refused")
+    assert planned("post hello").starts_with("refused")
+    assert planned("list 84").contains("list:84")
+    assert planned("list @jack").contains("not a list")
+    assert planned("posts @a -n 0").starts_with("refused")
+    assert planned("posts @a @b --cursor c").contains("single target")
+    assert planned("mcp") == "not a read"
+}
+
+test "account lines show health and never a cookie" {
+    let row = leech.store.CookieHealthRow {
+        id: "ck1",
+        state: "dead",
+        reason: "logged out",
+        consecutive_errors: 0,
+        backoff_until_ns: 0,
+        updated_at_ns: 0,
+    }
+    assert account_line("ck1", ["read", "bulk"], .Some(row)) == "ck1  dead  read,bulk  logged out"
+    assert account_line("ck2", ["read"], .None) == "ck2  unused  read"
+}
+
+test "schedule lines show the next run" {
+    let v = leech.automation.ScheduleView {
+        name: "w",
+        cron: "0 * * * *",
+        strategy: "sync_user",
+        next_run_ns: .None,
+        last_run_ns: .None,
+        last_error: .None,
+    }
+    assert schedule_line(v) == "w  0 * * * *  sync_user  next: never"
+}

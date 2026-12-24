@@ -1,0 +1,113 @@
+/// Property tests for the engine's three core invariants: bounded quote hydration, duplicate-free
+/// feeds, and search packing that stays within the length cap.
+namespace leech.engine
+
+/// Runs the planner over `edges` (post `i` quotes post `edges[i]`) the way hydration does, and
+/// checks the bounds at every step. Ids at or past `known` start out missing.
+priv fn quote_walk_is_bounded(edges: Vec<u64>, known: u64, max_depth: u8) -> bool {
+    let index = PostIndex.new(fixture_key())
+    for i in 0..known { index.add("${i}", .Some("${edges[i]}")) }
+    let plan = QuotePlanner.new(["0"], max_depth, fixture_key())
+    let requested: Set<str> = Set.new()
+    let rounds: u8 = 0
+    while !plan.is_done() {
+        for id in plan.next_level(index) {
+            // Asking twice for one id would mean the walk had looped.
+            if !requested.insert(id.clone()) { return false }
+            let at = std.num.parse_u64(id) ?? 0
+            index.add(id, .Some("${edges[at]}"))
+        }
+        rounds += 1
+        if rounds > MAX_QUOTE_DEPTH || plan.depth() > MAX_QUOTE_DEPTH { return false }
+    }
+    rounds <= clamp_quote_depth(max_depth)
+}
+
+test "quote hydration never passes depth three and never loops on any quote graph" {
+    verify.property(name: "quote_depth", seed: 7001, trials: 500) { mut t =>
+        // Every post quotes some post in the same small set, so cycles are the common case.
+        let n = t.uint_span(1, 12)
+        let edges: Vec<u64> = []
+        for _ in 0..n { edges.push(t.pick(n)) }
+        let known = t.uint_span(1, n)
+        let depth = t.uint_span(0, 9).to_u8()
+        quote_walk_is_bounded(edges, known, depth)
+    }
+}
+
+test "the two-post quote cycle is bounded at every depth" {
+    for depth in 0..10 {
+        assert quote_walk_is_bounded([1, 0], 1, depth.to_u8())
+        assert quote_walk_is_bounded([0], 1, depth.to_u8())
+    }
+}
+
+/// Checks one deduplicated feed against its input: no repeated id, no lost id, and pins kept.
+priv fn dedup_holds(ids: Vec<u64>, pins: Vec<bool>) -> bool {
+    let posts: Vec<leech.model.Post> = []
+    let want: Set<str> = Set.new()
+    let want_pinned: Set<str> = Set.new()
+    for i in 0..ids.len() {
+        let p = fixture_post("${ids[i]}")
+        p.is_pinned = pins[i]
+        want.insert(p.id.clone())
+        if pins[i] { want_pinned.insert(p.id.clone()) }
+        posts.push(p)
+    }
+    let out = dedup_feed(posts, fixture_key())
+    let seen: Set<str> = Set.new()
+    for p in out {
+        if !seen.insert(p.id.clone()) || !want.contains(p.id) { return false }
+        if p.is_pinned != want_pinned.contains(p.id) { return false }
+    }
+    out.len() == want.len()
+}
+
+test "dedup leaves no duplicate ids, loses none, and preserves pins" {
+    verify.property(name: "dedup_feed", seed: 7002, trials: 400) { mut t =>
+        let n = t.uint_span(0, 24)
+        let ids: Vec<u64> = []
+        let pins: Vec<bool> = []
+        for _ in 0..n {
+            ids.push(t.uint_span(1, 10))
+            pins.push(t.bool())
+        }
+        dedup_holds(ids, pins)
+    }
+}
+
+/// Checks that every packed query fits the cap and that each handle appears exactly once.
+priv fn packing_holds(handles: Vec<str>, since_id: Option<str>) -> bool {
+    let queries = pack_search_multiplex_queries(handles, since_id, fixture_key())
+    let found: Vec<str> = []
+    for q in queries {
+        if q.len() > MAX_SEARCH_QUERY_LEN || !q.starts_with("(") { return false }
+        let close = q.find(")") ?? 0
+        if close < 2 { return false }
+        let body: str = q[1..close].clone()
+        for term in body.split(" OR ") {
+            if !term.starts_with("from:") { return false }
+            found.push(term["from:".len()..].clone())
+        }
+        if since_id is .Some(id) {
+            if !q.ends_with(" since_id:$id") { return false }
+        }
+    }
+    let want = dedup_ids(handles, fixture_key())
+    found == want
+}
+
+test "search packing fits 512 characters and covers every handle once" {
+    verify.property(name: "multiplex_pack", seed: 7003, trials: 300) { mut t =>
+        let n = t.uint_span(0, 120)
+        let handles: Vec<str> = []
+        for _ in 0..n {
+            let len = t.uint_span(1, MAX_HANDLE_LEN)
+            let h: str = ""
+            for _ in 0..len { h.push_byte('a' + t.pick(26).to_u8()) }
+            handles.push(h)
+        }
+        let since: Option<str> = if t.bool() { .Some("${t.draw<u64>()}") } else { .None }
+        packing_holds(handles, since)
+    }
+}

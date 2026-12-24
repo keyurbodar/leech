@@ -1,0 +1,646 @@
+namespace leech.registry
+
+// Query ids and feature switches rotate with every X web release, so none are compiled in.
+// `resolve` looks in memory, then in `leech.store`, then syncs the published GraphQL document
+// from GitHub, and last scans the scripts x.com serves to logged-out visitors.
+
+pub const GRAPHQL_DOC_URL: str = "https://raw.githubusercontent.com/fa0311/TwitterInternalAPIDocument/master/docs/json/GraphQL.json"
+pub const API_DOC_URL: str = "https://raw.githubusercontent.com/fa0311/TwitterInternalAPIDocument/master/docs/json/API.json"
+pub const GRAPHQL_BASE_URL: str = "https://x.com/i/api/graphql"
+
+priv const JETFUEL_PAGE_URL: str = "https://x.com/i/jf/"
+priv const HOME_PAGE_URL: str = "https://x.com/"
+
+/// Scripts are fetched only from under these two roots, whatever a page links to.
+priv const LEGACY_SCRIPT_ROOT: str = "https://abs.twimg.com/responsive-web/client-web/"
+priv const VITE_SCRIPT_ROOT: str = "https://abs.twimg.com/x-web/"
+
+priv const KV_USER_AGENT: str = "registry.user_agent"
+priv const KV_BEARER: str = "registry.bearer_token"
+priv const KV_GRAPHQL_ETAG: str = "registry.etag.graphql"
+priv const KV_API_ETAG: str = "registry.etag.api"
+priv const KV_CHECKED_AT: str = "registry.checked_at_ns"
+
+// Only for reading public pages before the first sync has stored a current User-Agent.
+priv const BOOTSTRAP_USER_AGENT: str = "Mozilla/5.0"
+
+priv const CATALOG_TTL_NS: i64 = 86400000000000
+priv const RETRY_AFTER_NS: i64 = 300000000000
+priv const FETCH_TIMEOUT_MS: u64 = 30000
+priv const MAX_LIVE_SCRIPTS: u64 = 120
+priv const MAX_NAME_LEN: u64 = 128
+
+@derive(Eq, Show)
+pub enum RegistryError {
+    Fetch { url: str, message: str },
+    Status { url: str, status: u16 },
+    Parse { source: str, message: str },
+    Store { message: str },
+    UnknownOp { op_name: str },
+}
+
+/// One GraphQL operation. `features_json` and `field_toggles_json` are flat `{"name": bool}`
+/// objects holding every switch the operation declares.
+@derive(Eq, Show)
+pub struct OpSpec {
+    pub op_name: str
+    pub query_id: str
+    pub method: str
+    pub features_json: str
+    pub field_toggles_json: str
+}
+
+@derive(Eq, Show)
+pub struct SyncReport {
+    /// Operations written, `0` when GitHub answered that nothing changed.
+    pub ops_updated: u64
+    pub headers_updated: bool
+}
+
+priv struct Miss {
+    op_name: str
+    at_ns: i64
+}
+
+/// In-memory tier of the registry, plus the bookkeeping that stops a dead network or an unknown
+/// operation from being retried on every call.
+pub struct Registry {
+    priv ops: Vec<OpSpec>
+    priv misses: Vec<Miss>
+    priv checked_at_ns: Option<i64>
+    priv sync_tried_at_ns: Option<i64>
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { ops: [], misses: [], checked_at_ns: .None, sync_tried_at_ns: .None }
+}
+
+// ---- resolution ----
+
+/// Finds `op_name`: memory, then the store, then a GitHub sync, then live x.com scripts. A
+/// catalog older than a day is revalidated first, and is still used when that fails. An
+/// operation no source knows fails `UnknownOp`, without new requests for five minutes.
+pub fn resolve(mut r: Registry, mut store: leech.store.Store, op_name: str) -> OpSpec
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { RegistryError }
+{
+    let now = std.sys.Clock.wall().ns
+    if catalog_is_stale(mut r, mut store, now)? && !within_retry(r.sync_tried_at_ns, now) {
+        r.sync_tried_at_ns = Option.Some(now)
+        let synced = try sync_from_github(mut r, mut store)
+        // Offline or rate limited: the cached catalog or the live scripts may still answer.
+        if synced is .Err(e) && e is .Store(_) { fail e.clone() }
+    }
+    if find_op(r.ops, op_name) is .Some(spec) { return spec }
+    if stored_op(mut store, op_name)? is .Some(spec) {
+        remember(mut r, spec)
+        return spec
+    }
+    r.misses.retain(|m| within_retry(Option.Some(m.at_ns), now))
+    if r.misses.any(|m| m.op_name == op_name) { fail RegistryError.UnknownOp { op_name: op_name.clone() } }
+    let live = try refresh_from_live_x(mut r, mut store, op_name)
+    match live {
+        .Ok(spec) => spec,
+        .Err(e) => {
+            // Only a completed search proves the operation is missing; a network error may pass.
+            if e is .UnknownOp(_) { r.misses.push(Miss { op_name: op_name.clone(), at_ns: now }) }
+            fail e
+        }
+    }
+}
+
+// Reads the store only when the remembered check is missing or old, so memory hits stay cheap and
+// a sync by another process still counts.
+priv fn catalog_is_stale(mut r: Registry, mut store: leech.store.Store, now: i64) -> bool needs { std.sys.Fs } fails { RegistryError } {
+    if checked_recently(r.checked_at_ns, now) { return false }
+    let .Some(text) = read_kv(mut store, KV_CHECKED_AT)? else { return true }
+    r.checked_at_ns = Option.Some(std.text.parse_i64(text) ?? 0)
+    !checked_recently(r.checked_at_ns, now)
+}
+
+priv fn checked_recently(at_ns: Option<i64>, now: i64) -> bool {
+    let .Some(at) = at_ns else { return false }
+    std.i64.saturating_sub(now, at) <= CATALOG_TTL_NS
+}
+
+priv fn within_retry(at_ns: Option<i64>, now: i64) -> bool {
+    let .Some(at) = at_ns else { return false }
+    std.i64.saturating_sub(now, at) < RETRY_AFTER_NS
+}
+
+priv fn find_op(ops: Vec<OpSpec>, op_name: str) -> Option<OpSpec> {
+    for o in ops {
+        if o.op_name == op_name { return Option.Some(o.clone()) }
+    }
+    .None
+}
+
+priv fn remember(mut r: Registry, spec: OpSpec) {
+    r.ops.retain(|o| o.op_name != spec.op_name)
+    r.ops.push(spec.clone())
+}
+
+/// The web client's public bearer token, once a sync has stored it.
+pub fn bearer_token(mut store: leech.store.Store) -> Option<str> needs { std.sys.Fs } fails { RegistryError } {
+    read_kv(mut store, KV_BEARER)?
+}
+
+/// The latest browser User-Agent, once a sync has stored it.
+pub fn user_agent(mut store: leech.store.Store) -> Option<str> needs { std.sys.Fs } fails { RegistryError } {
+    read_kv(mut store, KV_USER_AGENT)?
+}
+
+// ---- store access ----
+
+priv fn store_error(e: leech.store.StoreError) -> RegistryError { RegistryError.Store { message: "$e" } }
+
+priv fn read_kv(mut store: leech.store.Store, key: str) -> Option<str> needs { std.sys.Fs } fails { RegistryError } {
+    try { leech.store.get_kv(mut store, key)? } catch { e => fail store_error(e) }
+}
+
+priv fn write_kv(mut store: leech.store.Store, key: str, val: str) -> () needs { std.sys.Fs } fails { RegistryError } {
+    try { leech.store.set_kv(mut store, key, val)? } catch { e => fail store_error(e) }
+}
+
+priv fn stored_op(mut store: leech.store.Store, op_name: str) -> Option<OpSpec> needs { std.sys.Fs } fails { RegistryError } {
+    let found = try { leech.store.get_registry_entry(mut store, op_name)? } catch { e => fail store_error(e) }
+    let .Some(e) = found else { return .None }
+    Option.Some(OpSpec {
+        op_name: e.op_name.clone(),
+        query_id: e.query_id.clone(),
+        method: e.method.clone(),
+        features_json: e.features_json.clone(),
+        field_toggles_json: e.field_toggles_json.clone(),
+    })
+}
+
+priv fn save_ops(mut store: leech.store.Store, ops: Vec<OpSpec>, etag: str) -> () needs { std.sys.Clock, std.sys.Fs } fails { RegistryError } {
+    let now = std.sys.Clock.wall().ns
+    let entries: Vec<leech.store.RegistryEntry> = []
+    for o in ops {
+        entries.push(leech.store.RegistryEntry {
+            op_name: o.op_name.clone(),
+            query_id: o.query_id.clone(),
+            method: o.method.clone(),
+            features_json: o.features_json.clone(),
+            field_toggles_json: o.field_toggles_json.clone(),
+            etag: etag.clone(),
+            fetched_at_ns: now,
+        })
+    }
+    try { leech.store.upsert_registry_entries(mut store, entries)? } catch { e => fail store_error(e) }
+}
+
+// ---- HTTP ----
+
+priv fn header(name: str, value: str) -> leech.transport.Header {
+    leech.transport.Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn http_get(url: str, headers: Vec<leech.transport.Header>) -> leech.transport.HttpResponse
+    needs { leech.transport.Transport } fails { RegistryError }
+{
+    let req = leech.transport.HttpRequest {
+        method: "GET",
+        url: url.clone(),
+        headers: headers.clone(),
+        body: .None,
+        timeout_ms: FETCH_TIMEOUT_MS,
+    }
+    try { leech.transport.Transport.send(req)? } catch {
+        e => fail RegistryError.Fetch { url: url.clone(), message: "$e" }
+    }
+}
+
+priv fn response_header(resp: leech.transport.HttpResponse, name: str) -> str {
+    for h in resp.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+// ---- tier 2: GitHub ----
+
+/// Syncs operations, the public bearer token and the User-Agent from the published documents.
+/// Both requests are conditional on the stored ETag, so an unchanged catalog costs two `304`s.
+pub fn sync_from_github(mut r: Registry, mut store: leech.store.Store) -> SyncReport
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { RegistryError }
+{
+    let report = SyncReport { ops_updated: 0, headers_updated: false }
+    if fetch_if_changed(mut store, GRAPHQL_DOC_URL, KV_GRAPHQL_ETAG)? is .Some(resp) {
+        let ops = parse_graphql_doc(resp.body)?
+        let etag = response_header(resp, "etag")
+        save_ops(mut store, ops, etag)?
+        // Saved after the rows: an interrupted sync downloads again instead of trusting a 304.
+        write_kv(mut store, KV_GRAPHQL_ETAG, etag)?
+        r.ops.clear()
+        r.misses.clear()
+        report.ops_updated = ops.len()
+    }
+    if fetch_if_changed(mut store, API_DOC_URL, KV_API_ETAG)? is .Some(resp) {
+        let found = parse_api_headers(resp.body)?
+        write_kv(mut store, KV_USER_AGENT, found.user_agent)?
+        write_kv(mut store, KV_BEARER, found.bearer)?
+        write_kv(mut store, KV_API_ETAG, response_header(resp, "etag"))?
+        report.headers_updated = true
+    }
+    let now = std.sys.Clock.wall().ns
+    write_kv(mut store, KV_CHECKED_AT, "$now")?
+    r.checked_at_ns = Option.Some(now)
+    report
+}
+
+// `.None` when the server answers 304 to the stored ETag.
+priv fn fetch_if_changed(mut store: leech.store.Store, url: str, etag_key: str) -> Option<leech.transport.HttpResponse>
+    needs { leech.transport.Transport, std.sys.Fs } fails { RegistryError }
+{
+    let headers: Vec<leech.transport.Header> = [header("Accept", "application/json")]
+    let etag = (read_kv(mut store, etag_key)?) ?? ""
+    if etag.len() > 0 { headers.push(header("If-None-Match", etag)) }
+    let resp = http_get(url, headers)?
+    if resp.status == 304 { return .None }
+    if resp.status != 200 { fail RegistryError.Status { url: url.clone(), status: resp.status } }
+    Option.Some(resp)
+}
+
+priv fn parse_error(source: str, message: str) -> RegistryError {
+    RegistryError.Parse { source: source.clone(), message: message.clone() }
+}
+
+/// Extracts every operation from `GraphQL.json`, sorted by name. The document repeats operations
+/// that several bundles declare; the first copy wins.
+pub fn parse_graphql_doc(body: str) -> Vec<OpSpec> fails { RegistryError } {
+    let doc = try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { at, expected, .. } => fail parse_error("GraphQL.json", "byte $at: expected $expected")
+    }
+    let root = doc.root()
+    if !root.is_array() { fail parse_error("GraphQL.json", "expected an array of operations") }
+    let ops: Vec<OpSpec> = []
+    let it = root.elems()
+    while it.next(root) is .Some(entry) {
+        if entry.get("exports") is .Some(exports) {
+            if op_from_export(exports) is .Some(op) { ops.push(op.clone()) }
+        }
+    }
+    if ops.len() == 0 { fail parse_error("GraphQL.json", "no operations found") }
+    // `sort_by` is stable, so the first copy of a name stays first.
+    ops.sort_by(|a: OpSpec, b: OpSpec| -> std.Ordering { std.text.cmp(a.op_name, b.op_name) })
+    ops.dedup_by(|a: OpSpec, b: OpSpec| -> bool { a.op_name == b.op_name })
+    ops
+}
+
+priv fn node_text(n: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .None }
+    v.as_str()
+}
+
+priv fn op_from_export(x: std.json.DocNode) -> Option<OpSpec> {
+    let op_name = node_text(x, "operationName") ?? ""
+    let query_id = node_text(x, "queryId") ?? ""
+    if !is_token(op_name) || !is_token(query_id) { return .None }
+    let features: str = "{"
+    let toggles: str = "{"
+    if x.get("metadata") is .Some(meta) {
+        if meta.get("featureSwitches") is .Some(names) {
+            let it = names.elems()
+            while it.next(names) is .Some(n) {
+                let name = n.as_str() ?? ""
+                push_flag(mut features, name, switch_is_on(meta, name))
+            }
+        }
+        if meta.get("fieldToggles") is .Some(names) {
+            let it = names.elems()
+            while it.next(names) is .Some(n) {
+                let name = n.as_str() ?? ""
+                push_flag(mut toggles, name, toggle_default(name))
+            }
+        }
+    }
+    features.push("}")
+    toggles.push("}")
+    let method = http_method(op_name, node_text(x, "operationType") ?? "query")
+    Option.Some(OpSpec { op_name, query_id, method, features_json: features, field_toggles_json: toggles })
+}
+
+// The document writes values as the strings "true" and "false". A switch without a value is off,
+// but still listed, because X rejects a request that omits a declared switch.
+priv fn switch_is_on(meta: std.json.DocNode, name: str) -> bool {
+    let .Some(values) = meta.get("featureSwitch") else { return false }
+    let .Some(entry) = values.get(name) else { return false }
+    let .Some(v) = entry.get("value") else { return false }
+    v.as_bool() ?? ((v.as_str() ?? "") == "true")
+}
+
+// Article bodies are the only toggled fields leech reads.
+priv fn toggle_default(name: str) -> bool {
+    name == "withArticleRichContentState" || name == "withArticlePlainText"
+}
+
+// X serves these reads over POST, although the published catalog lists them as GET.
+priv fn is_post_read(op_name: str) -> bool {
+    op_name == "SearchTimeline" || op_name == "Followers" || op_name == "Following"
+}
+
+priv fn http_method(op_name: str, operation_type: str) -> str {
+    if operation_type == "mutation" || is_post_read(op_name) { "POST" } else { "GET" }
+}
+
+priv struct WebHeaders {
+    user_agent: str
+    bearer: str
+}
+
+priv fn parse_api_headers(body: str) -> WebHeaders fails { RegistryError } {
+    let doc = try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { at, expected, .. } => fail parse_error("API.json", "byte $at: expected $expected")
+    }
+    let .Some(headers) = doc.root().get("header") else { fail parse_error("API.json", "no `header` object") }
+    let authorization = node_text(headers, "authorization") ?? ""
+    let user_agent = node_text(headers, "user-agent") ?? ""
+    let bearer: str = authorization.strip_prefix("Bearer ") ?? ""
+    if bearer.len() == 0 || user_agent.len() == 0 {
+        fail parse_error("API.json", "no bearer token or user-agent in `header`")
+    }
+    WebHeaders { user_agent, bearer }
+}
+
+// ---- tier 3: live x.com scripts ----
+
+/// Finds `op_name` in the scripts x.com serves to logged-out visitors and stores it. Call it
+/// directly when X answers 404 for a cached query id. Every classic-bundle operation seen on the
+/// way is stored too, since ids rotate together.
+pub fn refresh_from_live_x(mut r: Registry, mut store: leech.store.Store, op_name: str) -> OpSpec
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { RegistryError }
+{
+    let agent = (read_kv(mut store, KV_USER_AGENT)?) ?? BOOTSTRAP_USER_AGENT.clone()
+    let headers: Vec<leech.transport.Header> = [header("User-Agent", agent), header("Accept", "*/*"), header("Accept-Language", "en")]
+
+    let flags: Vec<str> = []
+    let queue: Vec<str> = []
+    let page_error: Option<RegistryError> = .None
+    for page in [JETFUEL_PAGE_URL, HOME_PAGE_URL] {
+        match (try http_get(page, headers)) {
+            .Ok(resp) => {
+                flags.append_move(true_flags(resp.body))
+                enqueue_scripts(mut queue, resp.body, page)
+            }
+            .Err(e) => { page_error = Option.Some(e) }
+        }
+    }
+    if queue.len() == 0 {
+        if page_error is .Some(e) { fail e.clone() }
+        fail parse_error(JETFUEL_PAGE_URL, "no client scripts linked")
+    }
+    flags.sort()
+
+    let next: u64 = 0
+    while next < queue.len() {
+        let url = queue[next].clone()
+        next += 1
+        // One missing chunk must not end the search.
+        let .Ok(resp) = try http_get(url, headers) else { continue }
+        if resp.status != 200 { continue }
+
+        let ops = parse_bundle_ops(resp.body, flags)
+        let found = find_op(ops, op_name)
+        if found is .None {
+            found = find_op(parse_relay_ops(resp.body), op_name)
+            if found is .Some(spec) { ops.push(spec.clone()) }
+        }
+        if ops.len() > 0 {
+            save_ops(mut store, ops, "")?
+            r.ops.retain(|o| find_op(ops, o.op_name) is .None)
+        }
+        if found is .Some(spec) {
+            remember(mut r, spec)
+            return spec.clone()
+        }
+        enqueue_scripts(mut queue, resp.body, url)
+    }
+    fail RegistryError.UnknownOp { op_name: op_name.clone() }
+}
+
+// Names of the switches a page turns on: `"name":{"value":true`.
+priv fn true_flags(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = html
+    let at: u64 = 0
+    loop {
+        let .Ok(hit) = try html.find_from("\":{\"value\":true", at) else { break }
+        let start = hit
+        while start > 0 && is_token_byte(bytes[start - 1]) { start -= 1 }
+        if start < hit { out.push(html[start..hit].clone()) }
+        at = hit + 1
+    }
+    out
+}
+
+/// Parses classic webpack operations:
+/// `{queryId:"…",operationName:"…",operationType:"…",metadata:{featureSwitches:[…],fieldToggles:[…]}}`.
+/// `flags` is the sorted list of switches that are on.
+pub fn parse_bundle_ops(js: str, flags: Vec<str>) -> Vec<OpSpec> {
+    let out: Vec<OpSpec> = []
+    let at: u64 = 0
+    loop {
+        let .Ok(hit) = try js.find_from("queryId:", at) else { break }
+        at = hit + 8
+        let .Some(id) = quoted_after(js, hit, "queryId:") else { continue }
+        let .Some(name) = quoted_after(js, id.end, ",operationName:") else { continue }
+        let .Some(kind) = quoted_after(js, name.end, ",operationType:") else { continue }
+        at = kind.end
+        if !is_token(id.text) || !is_token(name.text) { continue }
+
+        let switches = name_list(js, kind.end, ",metadata:{featureSwitches:[")
+        let toggled = name_list(js, switches.end, ",fieldToggles:[")
+        let features: str = "{"
+        for s in switches.names { push_flag(mut features, s, (try flags.binary_search(s)) is .Ok(_)) }
+        features.push("}")
+        let toggles: str = "{"
+        for t in toggled.names { push_flag(mut toggles, t, toggle_default(t)) }
+        toggles.push("}")
+        out.push(OpSpec {
+            op_name: name.text.clone(),
+            query_id: id.text.clone(),
+            method: http_method(name.text, kind.text),
+            features_json: features,
+            field_toggles_json: toggles,
+        })
+    }
+    out
+}
+
+/// Parses Vite/Relay operations: ``params:{id:`…`,metadata:{…},name:`…`,operationKind:`…` ``.
+/// Relay sends no feature switches.
+pub fn parse_relay_ops(js: str) -> Vec<OpSpec> {
+    let out: Vec<OpSpec> = []
+    let at: u64 = 0
+    loop {
+        let .Ok(hit) = try js.find_from("params:{id:", at) else { break }
+        at = hit + 11
+        let .Some(id) = quoted_after(js, hit, "params:{id:") else { continue }
+        let .Ok(name_at) = try js.find_from(",name:", id.end) else { break }
+        let .Some(name) = quoted_after(js, name_at, ",name:") else { continue }
+        // Requiring the kind right after the name keeps an unrelated `name` from matching.
+        let .Some(kind) = quoted_after(js, name.end, ",operationKind:") else { continue }
+        at = kind.end
+        if !is_token(id.text) || !is_token(name.text) { continue }
+        out.push(OpSpec {
+            op_name: name.text.clone(),
+            query_id: id.text.clone(),
+            method: http_method(name.text, kind.text),
+            features_json: "{}",
+            field_toggles_json: "{}",
+        })
+    }
+    out
+}
+
+priv struct Quoted {
+    text: str
+    end: u64
+}
+
+// The string literal right after `label` at byte `at`; `end` is just past its closing quote.
+priv fn quoted_after(js: str, at: u64, label: str) -> Option<Quoted> {
+    if !js.matches_at(at, label) { return .None }
+    quoted_at(js, at + label.len())
+}
+
+priv fn quoted_at(js: str, at: u64) -> Option<Quoted> {
+    let bytes: [u8] = js
+    let n: u64 = js.len()
+    if at >= n || !is_quote(bytes[at]) { return .None }
+    let close = std.bytes.find_byte(bytes, at + 1, n, bytes[at])
+    if close >= n { return .None }
+    Option.Some(Quoted { text: js[(at + 1)..close].clone(), end: close + 1 })
+}
+
+priv struct NameList {
+    names: Vec<str>
+    end: u64
+}
+
+// The string array that `label` opens at byte `at`; empty, ending at `at`, when it is not there.
+priv fn name_list(js: str, at: u64, label: str) -> NameList {
+    let names: Vec<str> = []
+    if !js.matches_at(at, label) { return NameList { names, end: at } }
+    let bytes: [u8] = js
+    let n: u64 = js.len()
+    let i = at + label.len()
+    while quoted_at(js, i) is .Some(q) {
+        names.push(q.text.clone())
+        i = q.end
+        if i < n && bytes[i] == ',' { i += 1 }
+    }
+    if i < n && bytes[i] == ']' { i += 1 }
+    NameList { names, end: i }
+}
+
+// Adds every allowed script `text` links to, up to `MAX_LIVE_SCRIPTS` in all.
+priv fn enqueue_scripts(mut queue: Vec<str>, text: str, base: str) {
+    let bytes: [u8] = text
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while queue.len() < MAX_LIVE_SCRIPTS {
+        let .Ok(hit) = try text.find_from(".js", at) else { break }
+        let end = hit + 3
+        at = end
+        if end >= n || !is_quote(bytes[end]) { continue }
+        let start = hit
+        while start > 0 && is_url_byte(bytes[start - 1]) { start -= 1 }
+        let link_str: str = text[start..end].clone()
+        if script_url(base, link_str) is .Some(url) {
+            if !queue.contains(url) { queue.push(url.clone()) }
+        }
+    }
+}
+
+priv fn script_url(base: str, link: str) -> Option<str> {
+    // Translations hold no operations.
+    if link.contains("..") || link.contains("/i18n/") { return .None }
+    if link.starts_with(LEGACY_SCRIPT_ROOT) || link.starts_with(VITE_SCRIPT_ROOT) { return Option.Some(link.clone()) }
+    if !link.starts_with("./") || !base.starts_with(VITE_SCRIPT_ROOT) { return .None }
+    let slash = base.rfind("/") ?? 0
+    let dir: view str = base[0..(slash + 1)]
+    let rest: view str = link[2..link.len()]
+    Option.Some("$dir$rest")
+}
+
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+priv fn is_token_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+priv fn is_url_byte(b: u8) -> bool { is_token_byte(b) || b == '.' || b == '/' || b == ':' || b == '~' }
+
+// Ids and names end up in URLs and JSON unescaped, so anything else is refused here.
+priv fn is_token(s: str) -> bool {
+    if s.len() == 0 || s.len() > MAX_NAME_LEN { return false }
+    let bytes: [u8] = s
+    for i in 0u64..s.len() {
+        if !is_token_byte(bytes[i]) { return false }
+    }
+    true
+}
+
+// ---- requests ----
+
+// Appends one member to an object opened with "{".
+priv fn push_flag(mut out: str, name: str, on: bool) {
+    if !is_token(name) { return }
+    if out.len() > 1 { out.push(",") }
+    out.push("\"$name\":$on")
+}
+
+/// The request URL for `spec`. A GET carries `variables`, `features` and `fieldToggles` in the
+/// query, without the switches that are off when `compact_features` is set, because the full list
+/// can pass the server's URL limit (414). A POST URL is bare: send [[build_graphql_body]].
+pub fn build_graphql_url(spec: OpSpec, variables_json: str, compact_features: bool) -> str {
+    let url: str = "$GRAPHQL_BASE_URL/${spec.query_id}/${spec.op_name}"
+    if request_method(spec) == "POST" { return url }
+    let features = if compact_features { strip_false_flags(spec.features_json) } else { spec.features_json.clone() }
+    let toggles = if compact_features { strip_false_flags(spec.field_toggles_json) } else { spec.field_toggles_json.clone() }
+    url.push("?variables=")
+    std.url.encode_component(mut url, variables_json)
+    url.push("&features=")
+    std.url.encode_component(mut url, features)
+    if toggles != "{}" {
+        url.push("&fieldToggles=")
+        std.url.encode_component(mut url, toggles)
+    }
+    url
+}
+
+/// The JSON body for an operation sent with POST. `variables_json` must be a JSON object.
+pub fn build_graphql_body(spec: OpSpec, variables_json: str) -> str {
+    let out: str = "{\"variables\":"
+    out.push(variables_json)
+    out.push(",\"features\":")
+    out.push(spec.features_json)
+    if spec.field_toggles_json != "{}" {
+        out.push(",\"fieldToggles\":")
+        out.push(spec.field_toggles_json)
+    }
+    out.push(",\"queryId\":\"${spec.query_id}\"}")
+    out
+}
+
+/// `"GET"` or `"POST"`. Search and follower lists are always POST, whatever the source said.
+pub fn request_method(spec: OpSpec) -> str {
+    if is_post_read(spec.op_name) { "POST" } else { spec.method.clone() }
+}
+
+/// Drops the members of a JSON object that are `false`, keeping the rest in order. Text that is
+/// not a JSON object comes back unchanged.
+pub fn strip_false_flags(json: str) -> str {
+    let .Ok(doc) = try std.json.Doc.parse(json) else { return json.clone() }
+    let root = doc.root()
+    if !root.is_object() { return json.clone() }
+    let out: str = "{"
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.value.as_bool() == Option.Some(false) { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode<str>(f.key_str()))
+        out.push(":")
+        out.push(std.text.from_utf8_lossy(f.value.raw_bytes()))
+    }
+    out.push("}")
+    out
+}

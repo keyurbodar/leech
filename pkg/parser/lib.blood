@@ -1,0 +1,28 @@
+/// Normalizes X GraphQL, iOS/Android GraphQL and FxTwitter v2 JSON into `leech.model` entities.
+///
+/// Every entry point parses its body once into a flat `std.json.Doc` tape and copies only the
+/// strings that end up in the result. All lookups answer `Option`, so a malformed, truncated or
+/// reshaped payload yields a [[ParseError]] or a sparser result, never a runtime trap.
+namespace leech.parser
+
+/// Why a response body produced no result.
+@derive(Eq, Show)
+pub enum ParseError {
+    InvalidJson { at: u64 },
+    MissingData { what: str },
+    Api { code: i64, message: str },
+}
+
+/// One page of a timeline, search, list, bookmark or conversation response.
+pub struct ParsedTimeline {
+    /// Ids of top-level posts in display order, without duplicates; a pinned post comes first.
+    pub item_ids: Vec<str>
+    /// Every post on the page, including embedded retweeted and quoted posts, unique by id.
+    pub posts: Vec<leech.model.Post>
+    /// Every author and listed user on the page, unique by id.
+    pub users: Vec<leech.model.User>
+    pub top_cursor: Option<str>
+    pub bottom_cursor: Option<str>
+    pub show_more_cursors: Vec<str>
+    pub pinned_id: Option<str>
+}

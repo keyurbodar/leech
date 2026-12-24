@@ -1,0 +1,300 @@
+namespace leech.pool
+
+priv const T0: i64 = 1_766_570_000_000_000_000
+priv const T0_SEC: i64 = 1_766_570_000
+priv const SEC: i64 = 1_000_000_000
+
+priv fn cookie(id: str, tasks: Vec<str>) -> leech.model.CookieAccount {
+    leech.model.CookieAccount { id: id.clone(), auth_token: "tok-$id", ct0: "ct-$id", tasks: tasks.clone(), labels: [] }
+}
+
+/// A pool of cookies serving both lanes, with nothing reserved.
+priv fn open_pool(ids: [str]) -> Pool {
+    let cookies: Vec<leech.model.CookieAccount> = [cookie(id, []) for id in ids]
+    Pool.new(cookies, PoolSchedulerConfig { read_lane_reserve: 0 })
+}
+
+priv fn limits(limit: i64, remaining: i64, reset: i64) -> Vec<leech.transport.Header> {
+    [
+        leech.transport.Header { name: "X-Rate-Limit-Limit", value: "$limit" },
+        leech.transport.Header { name: "x-rate-limit-remaining", value: "$remaining" },
+        leech.transport.Header { name: "x-rate-limit-reset", value: "$reset" },
+    ]
+}
+
+/// Leases, fails with `kind`, and names the account used.
+priv fn fail_once(mut p: Pool, kind: FailureKind, headers: [leech.transport.Header], now_ns: i64) -> str fails { PoolError } {
+    let lease: CookieLease = p.acquire(.Read, "b", [], now_ns)?
+    let id: str = lease.account_id.clone()
+    p.release_failure(move lease, kind, headers, now_ns)
+    id
+}
+
+/// Leases, succeeds, and names the account used.
+priv fn pass_once(mut p: Pool, lane: leech.model.TaskLane, exclude: [str], headers: [leech.transport.Header], now_ns: i64) -> str fails { PoolError } {
+    let lease: CookieLease = p.acquire(lane, "b", exclude, now_ns)?
+    let id: str = lease.account_id.clone()
+    let _ = p.release_success(move lease, headers, 10, now_ns)
+    id
+}
+
+/// Takes a lease and names the account, leaving the request open. A held lease would have to be
+/// closed on every early exit of a test, so it is unpacked here and minted again by [[finish]].
+priv fn start(mut p: Pool, lane: leech.model.TaskLane, bucket: str, now_ns: i64) -> str fails { PoolError } {
+    let CookieLease { account_id, auth_token: _, ct0: _, bucket: _, acquired_at_ns: _ } = p.acquire(lane, bucket, [], now_ns)?
+    account_id
+}
+
+/// Ends, with success, a request opened by [[start]].
+priv fn finish(mut p: Pool, id: str, bucket: str, headers: [leech.transport.Header], now_ns: i64) {
+    let lease: CookieLease = CookieLease { account_id: id.clone(), auth_token: "", ct0: "", bucket: bucket.clone(), acquired_at_ns: now_ns }
+    let _ = p.release_success(move lease, headers, 10, now_ns)
+}
+
+test "a lease carries the cookie and is counted at once" {
+    let p: Pool = open_pool(["a"])
+    let CookieLease { account_id, auth_token, ct0, bucket, acquired_at_ns } = p.acquire(.Read, "b", [], T0)?
+    assert account_id == "a" && auth_token == "tok-a" && ct0 == "ct-a"
+    assert bucket == "b" && acquired_at_ns == T0
+    let open: BucketState = p.bucket_state("a", "b") ?? fail_state()
+    assert open.in_flight == 1 && open.remaining == 49
+    finish(mut p, "a", "b", limits(150, 149, T0_SEC + 600), T0 + SEC)
+    let done: BucketState = p.bucket_state("a", "b") ?? fail_state()
+    assert done == BucketState { limit: 150, remaining: 149, reset_epoch: T0_SEC + 600, in_flight: 0, parked_until_ns: 0, ewma_ms: 10 }
+}
+
+priv fn fail_state() -> BucketState {
+    BucketState { limit: 0, remaining: 0, reset_epoch: -1, in_flight: 99, parked_until_ns: -1, ewma_ms: 0 }
+}
+
+test "work spreads to idle cookies, then the fullest window, then the least recently used" {
+    let p: Pool = open_pool(["a", "b"])
+    assert start(mut p, .Read, "b", T0)? == "a"
+    assert start(mut p, .Read, "b", T0)? == "b"
+    finish(mut p, "a", "b", limits(100, 10, T0_SEC + 600), T0)
+    finish(mut p, "b", "b", limits(100, 90, T0_SEC + 600), T0)
+    assert pass_once(mut p, .Read, [], [], T0)? == "b"
+
+    let q: Pool = open_pool(["a", "b"])
+    assert pass_once(mut q, .Read, [], limits(100, 50, T0_SEC + 600), T0)? == "a"
+    assert pass_once(mut q, .Read, [], limits(100, 50, T0_SEC + 600), T0)? == "b"
+    assert pass_once(mut q, .Read, [], limits(100, 50, T0_SEC + 600), T0)? == "a"
+}
+
+test "the open-request cap holds across buckets" {
+    let p: Pool = open_pool(["a"])
+    let _ = start(mut p, .Read, "x", T0)?
+    let _ = start(mut p, .Read, "y", T0)?
+    let third: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], T0)
+    assert third is .Err(PoolError.PoolExhausted { .. })
+    finish(mut p, "a", "x", [], T0)
+    assert pass_once(mut p, .Read, [], [], T0)? == "a"
+}
+
+test "lanes and excluded ids are honoured" {
+    let p: Pool = Pool.new([cookie("r", ["read"]), cookie("k", ["bulk"])], PoolSchedulerConfig {})
+    assert pass_once(mut p, .Read, [], [], T0)? == "r"
+    // The bulk-only cookie is outside the read reserve.
+    assert pass_once(mut p, .Bulk, [], [], T0)? == "k"
+    let none: Result<str, PoolError> = try pass_once(mut p, .Read, ["r"], [], T0)
+    assert none is .Err(PoolError.PoolExhausted { .. })
+    let empty: Pool = Pool.new([], PoolSchedulerConfig {})
+    let nobody: Result<str, PoolError> = try pass_once(mut empty, .Bulk, [], [], T0)
+    assert nobody == .Err(PoolError.NoUsableAccounts { lane: .Bulk })
+}
+
+test "bulk work leaves the read reserve alone" {
+    let p: Pool = Pool.new([cookie("a", []), cookie("b", []), cookie("c", [])], PoolSchedulerConfig { read_lane_reserve: 2 })
+    assert start(mut p, .Bulk, "b", T0)? == "a"
+    // One more request on the cookie already in use costs the reserve nothing.
+    assert pass_once(mut p, .Bulk, [], [], T0)? == "a"
+    assert start(mut p, .Read, "b", T0)? == "b"
+    let starved: Result<str, PoolError> = try pass_once(mut p, .Bulk, [], [], T0)
+    assert starved == .Err(PoolError.ReadLaneReserved { bucket: "b" })
+    finish(mut p, "b", "b", [], T0)
+    assert start(mut p, .Bulk, "b", T0)? == "a"
+}
+
+test "a nearly spent bucket is parked until its reset, then starts a new window" {
+    let p: Pool = open_pool(["a"])
+    let _ = pass_once(mut p, .Read, [], limits(50, 2, T0_SEC + 100), T0)?
+    let parked: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], T0 + SEC)
+    assert parked == .Err(PoolError.PoolExhausted { bucket: "b", retry_after_sec: 99, earliest_reset_ns: T0 + 100 * SEC })
+    assert pass_once(mut p, .Read, [], [], T0 + 100 * SEC)? == "a"
+    assert (p.bucket_state("a", "b") ?? fail_state()).remaining == 49
+}
+
+test "a 429 parks one bucket past its reset and leaves the cookie healthy elsewhere" {
+    let p: Pool = open_pool(["a"])
+    assert fail_once(mut p, .RateLimited, limits(50, 0, T0_SEC + 60), T0)? == "a"
+    let b: BucketState = p.bucket_state("a", "b") ?? fail_state()
+    assert b.parked_until_ns >= T0 + 62 * SEC && b.parked_until_ns < T0 + 65 * SEC
+    assert p.account_state("a") == .Some(AccountState.Healthy)
+    assert start(mut p, .Read, "other", T0)? == "a"
+    // Without headers the park is the longest allowed, never more.
+    let q: Pool = open_pool(["a"])
+    let _ = fail_once(mut q, .RateLimited, limits(50, 0, T0_SEC + 90_000), T0)?
+    assert (q.bucket_state("a", "b") ?? fail_state()).parked_until_ns == T0 + 900 * SEC
+}
+
+test "a window without headers parks when spent and refills when the park ends" {
+    let cfg: PoolSchedulerConfig = PoolSchedulerConfig { read_lane_reserve: 0, default_bucket_limit: 3 }
+    let p: Pool = Pool.new([cookie("a", [])], cfg)
+    let _ = pass_once(mut p, .Read, [], [], T0)?
+    let spent: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], T0 + 899 * SEC)
+    assert spent is .Err(PoolError.PoolExhausted { .. })
+    assert pass_once(mut p, .Read, [], [], T0 + 900 * SEC)? == "a"
+}
+
+test "late headers cannot refill a window" {
+    let p: Pool = open_pool(["a"])
+    let _ = pass_once(mut p, .Read, [], limits(50, 20, T0_SEC + 600), T0)?
+    let _ = pass_once(mut p, .Read, [], limits(50, 40, T0_SEC + 600), T0)?
+    assert (p.bucket_state("a", "b") ?? fail_state()).remaining == 19
+    let _ = pass_once(mut p, .Read, [], limits(50, 45, T0_SEC + 300), T0)?
+    let b: BucketState = p.bucket_state("a", "b") ?? fail_state()
+    assert b.remaining == 18 && b.reset_epoch == T0_SEC + 600
+}
+
+test "transient errors climb the backoff ladder and one success clears it" {
+    let p: Pool = open_pool(["a"])
+    let now: i64 = T0
+    for (errors, wait_sec) in [(1u32, 2i64), (2, 5), (3, 15), (4, 60), (5, 60)] {
+        let _ = fail_once(mut p, .Transient, [], now)?
+        let .Some(AccountState.Degraded { consecutive_errors, backoff_until_ns }) = p.account_state("a") else {
+            assert false
+            return
+        }
+        assert consecutive_errors == errors
+        assert backoff_until_ns >= now + wait_sec * SEC && backoff_until_ns <= now + wait_sec * SEC * 5 / 4
+        let early: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], backoff_until_ns - 1)
+        assert early.is_err()
+        now = backoff_until_ns
+    }
+    assert pass_once(mut p, .Read, [], [], now)? == "a"
+    assert p.account_state("a") == .Some(AccountState.Healthy)
+}
+
+test "a challenged cookie sits out its quarantine and returns on probation" {
+    let p: Pool = open_pool(["a"])
+    let _ = fail_once(mut p, .Challenged, [], T0)?
+    let (st_t, st_h, st_d, st_c, st_x) = p.status_summary()
+    assert st_t == 1 && st_h == 0 && st_d == 0 && st_c == 1 && st_x == 0
+    let early: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], T0 + 1799 * SEC)
+    assert early is .Err(PoolError.PoolExhausted { retry_after_sec: 1, .. })
+    let _ = fail_once(mut p, .Transient, [], T0 + 1800 * SEC)?
+    assert p.account_state("a") is .Some(AccountState.Degraded { consecutive_errors: 2, .. })
+}
+
+test "a dead cookie stays dead, even when an older request then succeeds" {
+    let p: Pool = open_pool(["a"])
+    let slow: str = start(mut p, .Read, "b", T0)?
+    let _ = fail_once(mut p, .AuthDead, [], T0)?
+    finish(mut p, slow, "b", [], T0 + SEC)
+    let (st_t, st_h, st_d, st_c, st_x) = p.status_summary()
+    assert st_t == 1 && st_h == 0 && st_d == 0 && st_c == 0 && st_x == 1
+    let gone: Result<str, PoolError> = try pass_once(mut p, .Read, [], [], T0 + 1_000_000 * SEC)
+    assert gone == .Err(PoolError.NoUsableAccounts { lane: .Read })
+    assert p.clear_health("a") && !p.clear_health("missing")
+    assert pass_once(mut p, .Read, [], [], T0 + 1_000_000 * SEC)? == "a"
+}
+
+test "schema drift costs the cookie nothing" {
+    let p: Pool = open_pool(["a"])
+    let _ = fail_once(mut p, .SchemaDrift, [], T0)?
+    assert p.account_state("a") == .Some(AccountState.Healthy)
+    assert (p.bucket_state("a", "b") ?? fail_state()).ewma_ms == 0
+}
+
+test "a rotated ct0 is returned once and used by the next lease" {
+    let p: Pool = open_pool(["a"])
+    let headers: Vec<leech.transport.Header> = [
+        leech.transport.Header { name: "Set-Cookie", value: "guest_id=v1; Path=/" },
+        leech.transport.Header { name: "set-cookie", value: "ct0=abc123; Max-Age=21600; Secure" },
+    ]
+    let lease: CookieLease = p.acquire(.Read, "b", [], T0)?
+    let rotated: Option<str> = p.release_success(move lease, headers, 1, T0)
+    assert rotated == .Some("abc123")
+    let next: CookieLease = p.acquire(.Read, "b", [], T0)?
+    let ct0: str = next.ct0.clone()
+    let again: Option<str> = p.release_success(move next, headers, 1, T0)
+    assert ct0 == "abc123" && again.is_none()
+    assert rotated_ct0([leech.transport.Header { name: "Set-Cookie", value: "ct0=\"\"; Max-Age=0" }]).is_none()
+}
+
+test "X error codes outrank the status, and post text is never read as an error" {
+    for code in [32u64, 64, 89, 37] {
+        assert classify_x_error(200, "{\"errors\":[{\"code\":$code}]}") is .AuthDead
+    }
+    assert classify_x_error(403, "{\"errors\":[{\"code\":326}]}") is .Challenged
+    assert classify_x_error(200, "{\"errors\":[{\"message\":\"x\",\"extensions\":{\"code\":226}}]}") is .Challenged
+    assert classify_x_error(200, "{\"errors\":[{\"code\":88}]}") is .RateLimited
+    assert classify_x_error(400, "{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}") is .SchemaDrift
+    assert classify_x_error(200, "{\"errors\":[{\"code\":88},{\"code\":32}]}") is .AuthDead
+    assert classify_x_error(500, "{\"data\":{\"code\":32,\"text\":\"PersistedQueryNotFound\"}}") is .Transient
+}
+
+test "without a code the status decides" {
+    assert classify_x_error(429, "") is .RateLimited
+    assert classify_x_error(401, "<html>") is .AuthDead
+    assert classify_x_error(403, "{}") is .Challenged
+    assert classify_x_error(302, "/account/access") is .Challenged
+    for status in [400u16, 404, 422] { assert classify_x_error(status, "") is .SchemaDrift }
+    for status in [0u16, 500, 503] { assert classify_x_error(status, "not json") is .Transient }
+}
+
+test "a guest token is cached, and replaced when low, refused or old" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        leech.transport.StubRoute.respond("guest/activate", 200, [], "{\"guest_token\":\"1\"}"),
+        leech.transport.StubRoute.respond("guest/activate", 200, [], "{\"guest_token\":\"2\"}"),
+        leech.transport.StubRoute.respond("guest/activate", 200, [], "{\"guest_token\":\"3\"}"),
+    ]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: GuestTokenManager = GuestTokenManager.new("B")
+        assert g.get(T0)? == "1"
+        g.observe("1", 200, limits(50, 10, T0_SEC + 60))
+        assert g.get(T0)? == "1"
+        g.observe("1", 200, limits(50, 9, T0_SEC + 60))
+        assert g.get(T0)? == "2"
+        // A late refusal of the old token does not cost the new one.
+        g.observe("1", 403, [])
+        assert g.get(T0 + 8_999 * SEC)? == "2"
+        assert g.get(T0 + 9_000 * SEC)? == "3"
+        let sent: Vec<leech.transport.HttpRequest> = leech.transport.StubTransportCtrl.requests()
+        assert sent.len() == 3 && sent[0].method == "POST" && sent[0].url == GUEST_ACTIVATE_URL
+        assert leech.transport.header_get(sent[0].headers, "authorization") == .Some("Bearer B")
+    }
+}
+
+test "a failed activation is not repeated for 30 seconds" {
+    let routes: Vec<leech.transport.StubRoute> = [leech.transport.StubRoute.respond("guest/activate", 429, [], "")]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: GuestTokenManager = GuestTokenManager.new("B")
+        let first: Result<str, GuestTokenError> = try g.get(T0)
+        assert first == .Err(GuestTokenError.Rejected { status: 429 })
+        let second: Result<str, GuestTokenError> = try g.get(T0 + SEC)
+        assert second == .Err(GuestTokenError.BackingOff { retry_at_ns: T0 + 30 * SEC })
+        let _ = try g.get(T0 + 30 * SEC)
+        assert leech.transport.StubTransportCtrl.requests().len() == 2
+    }
+}
+
+test "health, windows and quarantines survive a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store: leech.store.Store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let p: Pool = open_pool(["a", "b", "c"])
+        let first: str = pass_once(mut p, .Read, [], limits(50, 30, T0_SEC + 600), T0)?
+        let second: str = fail_once(mut p, .AuthDead, [], T0)?
+        let third: str = fail_once(mut p, .Challenged, [], T0)?
+        for id in ["a", "b", "c"] { p.save_account(id, mut store, T0)? }
+
+        let q: Pool = open_pool(["a", "b", "c"])
+        q.restore(mut store)?
+        assert first == "a" && second == "b" && third == "c"
+        assert q.bucket_state("a", "b") == p.bucket_state("a", "b")
+        for id in ["a", "b", "c"] { assert q.account_state(id) == p.account_state(id) }
+        let (st_t, st_h, st_d, st_c, st_x) = q.status_summary()
+        assert st_t == 3 && st_h == 1 && st_d == 0 && st_c == 1 && st_x == 1
+    }
+}

@@ -1,0 +1,182 @@
+namespace leech.txid
+
+// Pages captured from x.com on 2026-12-24, cut to the parts read here. The expected ids come from
+// FxEmbed's `transaction.ts` run over the same pages.
+priv const KEY_A: str = "c6qcE4yk2MCpH+GDPsgeDYQSKEpOvePvmSvmH/mmErNAOL/Sx6eaiYVSyBqEhrAk"
+priv const PATH_A: str = "M 10,30 C 18,135 111,132 110,194 h 176 s 198,46 136,110 C 23,245 24,22 239,49 h 56 s 37,254 71,2 C 210,205 173,23 6,127 h 169 s 49,106 73,167 C 28,13 146,220 150,140 h 131 s 42,97 200,33 C 125,57 91,108 154,121 h 168 s 96,196 191,22 C 41,237 48,240 206,154 h 230 s 159,188 54,71 C 103,199 161,9 61,148 h 54 s 245,17 37,242 C 90,223 28,211 132,102 h 249 s 211,215 135,59 C 19,186 128,66 130,29 h 136 s 72,39 115,105 C 202,193 208,40 7,24 h 41 s 211,232 105,57 C 247,81 216,113 212,242 h 171 s 20,22 233,20 C 58,250 25,75 200,124 h 161 s 157,92 187,239 C 35,142 32,133 186,199 h 51 s 142,140 164,23 C 102,74 196,175 226,154 h 239 s 48,87 176,128 C 162,56 41,38 238,241 h 170 s 176,16 221,29 C 2,63 88,121 2,252 h 57 s 85,212 147,107"
+priv const KEY_B: str = "tsSNRZoFtho1GyMyHXPgvjsztOStEfWFA9MIqe+4yr6NFhX/sCxrRB/wbt6aftjB"
+priv const PATH_B: str = "M 10,30 C 148,146 141,95 52,5 h 2 s 193,147 112,160 C 41,242 26,229 232,223 h 152 s 90,218 197,127 C 239,189 236,195 251,191 h 58 s 54,132 15,1 C 110,94 176,53 121,100 h 215 s 246,66 107,76 C 89,46 117,125 33,73 h 155 s 243,124 58,15 C 53,160 135,229 92,182 h 94 s 237,74 129,94 C 93,61 47,65 189,208 h 231 s 59,81 26,80 C 31,34 245,51 65,99 h 134 s 208,134 202,10 C 16,189 109,198 191,75 h 39 s 246,230 14,241 C 85,89 193,108 96,148 h 14 s 66,221 50,241 C 61,33 237,81 226,52 h 220 s 76,9 69,204 C 132,212 10,40 103,179 h 72 s 52,243 209,162 C 169,0 209,227 84,120 h 184 s 132,84 5,237 C 126,103 40,191 45,107 h 234 s 208,3 165,108 C 95,18 52,242 202,130 h 154 s 246,178 241,105 C 115,96 6,133 3,153 h 117 s 223,124 132,230"
+
+priv const TWEETS: str = "/i/api/graphql/abc/UserTweets"
+priv const SEARCH: str = "/i/api/graphql/xyz/SearchTimeline"
+priv const NOW: i64 = 1_766_570_000
+
+priv fn svg(n: u64, d: str) -> str {
+    "<svg id=\"loading-x-anim-$n\" class=\"r\"><g><path d=\"M1 2\"></path><path d=\"$d\"></path></g></svg>"
+}
+
+/// A page with `d` in loading animation `which` and unusable paths in the other three.
+priv fn page(key: str, which: u64, d: str, scripts: str) -> str {
+    let out: str = "<html><head><meta name=\"twitter-site-verification\" content=\"$key\"/></head>"
+    for n in 0..4 {
+        out.push(svg(n, if n == which { d.clone() } else { "M 0,0 C 1" }))
+    }
+    out.push(scripts)
+    out
+}
+
+priv fn webpack_page() -> str {
+    page(KEY_A, 0, PATH_A, "<script>e={1:\"x\",59924:\"ondemand.s\",7:\"y\"}[e]+\".\"+{1:\"ab\",59924:\"6e873f5332b8b2bf\",7:\"cd\"}</script>")
+}
+
+priv fn vite_page() -> str {
+    page(KEY_B, 1, PATH_B, "<link href=\"https://abs.twimg.com/x-web/x-web/entry-client-logged-out-c65.js\">")
+}
+
+priv const SCRIPT_A: str = "a=parseInt(n[40],16)*(n[7], 16);b=(n[30],16)+(n[30],16);c=(n[123],16);d=n[4],16"
+
+priv fn ok_route(url: str, body: str) -> leech.transport.StubRoute {
+    leech.transport.StubRoute.respond(url, 200, [], body)
+}
+
+test "both captured pages give the reference animation keys" {
+    let a: Vec<u8> = decode_key(KEY_A)?
+    assert animation_key(a, PATH_A, [40, 7, 30, 30])? == "29ed30100100"
+    let b: Vec<u8> = decode_key(KEY_B)?
+    assert animation_key(b, PATH_B, [18, 5, 39, 40])? == "592e7510051eb851eb851ec0051eb851eb851ec100"
+}
+
+test "animate matches the reference inside and outside the unit interval" {
+    let clamped: Vec<f64> = [9.0, 8.0, 7.0, 250.0, 251.0, 252.0, 90.0, 30.0, 200.0, 100.0, 250.0]
+    assert animate(clamped, 1.25)? == "feffff0fae147ae147ae035c28f5c28f5c2035c28f5c28f5c20fae147ae147ae00"
+    assert animate(clamped, 0.02)? == "1e1d1c0f851eb851eb8504040f851eb851eb8500"
+    assert animate([18.0, 135.0, 111.0, 1.0, 2.0, 3.0, 200.0, 10.0, 255.0, 128.0, 64.0], 0.3)? == "d5c4c0170a3d70a3d70a110170a3d70a3d70a00"
+    assert animate([255.0, 0.0, 128.0, 0.0, 255.0, 64.0, 0.0, 0.0, 0.0, 255.0, 255.0], 0.5)? == "df20780fd70a3d70a3d702147ae147ae14802147ae147ae1480fd70a3d70a3d700"
+    assert animate([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 255.0, 51.0, 51.0, 204.0, 204.0], 0.0)? == "123100100"
+}
+
+test "the webpack page bootstraps and signs like the reference" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok_route("/i/jf/", webpack_page()),
+        ok_route("ondemand.s.6e873f5332b8b2bfa.js", SCRIPT_A),
+    ]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: TxIdGenerator = TxIdGenerator.new()
+        ensure_ready(mut g, NOW)?
+        assert generate_with_mask(g, "GET", TWEETS, NOW, 0)? == "AHOqnBOMpNjAqR/hgz7IHg2EEihKTr3j75kr5h/5phKzQDi/0senmomFUsgahIawJKBU/ARG3ZfYqNurAVOST64qotzzAw"
+        assert generate_with_mask(g, "POST", SEARCH, NOW, 90)? == "WinwxknW/oKa80W72WSSRFfeSHIQFOe5tcNxvEWj/EjpGmLliJ39wNPfCJJA3tzqfvoOpl5IQry2TQYwNSJduet7lQ/oWQ"
+        assert generate_with_mask(g, "GET", "/i/api/graphql/abc/UserTweets?variables=1", NOW, 0)? == generate_with_mask(g, "GET", TWEETS, NOW, 0)?
+        // Fresh material is not fetched again.
+        ensure_ready(mut g, NOW + 60)?
+        let sent: Vec<leech.transport.HttpRequest> = leech.transport.StubTransportCtrl.requests()
+        assert sent.len() == 2
+        for r in sent {
+            assert leech.transport.header_get(r.headers, "cookie").is_none()
+        }
+    }
+}
+
+test "the Vite page bootstraps through its entry, module and chunk" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok_route("/i/jf/", vite_page()),
+        ok_route("entry-client", "import{a}from\"./assets/one.js\";import\"./assets/two.js\";x(\"./assets/not-imported.js\")"),
+        ok_route("assets/one.js", "import(`./other.js`).then(e=>e.default())"),
+        ok_route("assets/two.js", "h=`x-client-transaction-id`;import(`./a.js`).then(e=>e.Slot);import(`./ccd.js`).then(e=>e.default())"),
+        ok_route("assets/ccd.js", "(e[18],16),(e[5],16),(e[39],16),(e[40],16)"),
+    ]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: TxIdGenerator = TxIdGenerator.new()
+        bootstrap(mut g, NOW)?
+        assert generate_with_mask(g, "GET", TWEETS, NOW, 0)? == "ALbEjUWaBbYaNRsjMh1z4L47M7TkrRH1hQPTCKnvuMq+jRYV/7Asa0Qf8G7emn7YwaBU/ATpHBxUJxhTWq3x2bndZVInAw"
+        assert generate_with_mask(g, "POST", SEARCH, NOW, 90)? == "Wuye1x/AX+xAb0F5aEcpuuRhae6+90uv31mJUvO14pDk10xPpep2MR5FqjSEwCSCm/oOpl7JIdUEufZeNTRWFBeoWinGWQ"
+    }
+}
+
+test "the migration link and form are followed to the real page" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        ok_route("/i/jf/", "<meta http-equiv=\"refresh\" content=\"0; url=https://twitter.com/x/migrate?tok=a%2Bb&amp;s=1\">"),
+        ok_route("twitter.com/x/migrate?tok=a%2Bb&s=1", "<form action=\"https://x.com/x/migrate\" method=\"post\" name=\"f\"><input type=\"hidden\" name=\"tok\" value=\"a/b\"><input name=\"data\" value=\"z\"></form>"),
+        ok_route("https://x.com/x/migrate", webpack_page()),
+        ok_route("ondemand.s.", SCRIPT_A),
+    ]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: TxIdGenerator = TxIdGenerator.new()
+        bootstrap(mut g, NOW)?
+        let sent: Vec<leech.transport.HttpRequest> = leech.transport.StubTransportCtrl.requests()
+        assert sent[2].method == "POST"
+        assert sent[2].body == .Some("tok=a%2Fb&data=z")
+    }
+}
+
+test "a redirect away from X is refused" {
+    let routes: Vec<leech.transport.StubRoute> = [
+        leech.transport.StubRoute.respond("/i/jf/", 302, [leech.transport.Header { name: "Location", value: "https://x.com.evil.test/" }], ""),
+    ]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: TxIdGenerator = TxIdGenerator.new()
+        let outcome: Result<(), TxIdError> = try bootstrap(mut g, NOW)
+        assert outcome is .Err(TxIdError.Fetch { .. })
+        assert leech.transport.StubTransportCtrl.requests().len() == 1
+    }
+}
+
+test "a failed bootstrap waits before the next try" {
+    let routes: Vec<leech.transport.StubRoute> = [ok_route("/i/jf/", "<html></html>")]
+    provide { leech.transport.StubTransport(move routes) } {
+        let g: TxIdGenerator = TxIdGenerator.new()
+        let first: Result<(), TxIdError> = try ensure_ready(mut g, NOW)
+        assert first is .Err(TxIdError.Layout { .. })
+        let second: Result<(), TxIdError> = try ensure_ready(mut g, NOW + 1)
+        assert second is .Err(TxIdError.NotBootstrapped)
+        assert leech.transport.StubTransportCtrl.requests().len() == 1
+        let third: Result<(), TxIdError> = try ensure_ready(mut g, NOW + RETRY_AFTER_SEC)
+        assert third.is_err()
+        assert leech.transport.StubTransportCtrl.requests().len() == 2
+    }
+}
+
+test "exported state signs the same after import, and bad state is refused" {
+    let g: TxIdGenerator = TxIdGenerator.new()
+    assert export_state(g).is_none()
+    let unsigned: Result<str, TxIdError> = try generate(mut g, "GET", TWEETS, NOW)
+    assert unsigned == .Err(TxIdError.NotBootstrapped)
+    install(mut g, TxIdState { created_at: NOW, key: KEY_A, animation_key: "29ed30100100", asset_url: "u" })?
+    let copy: TxIdGenerator = TxIdGenerator.new()
+    import_state(mut copy, export_state(g) ?? "")?
+    assert generate_with_mask(copy, "GET", TWEETS, NOW, 7)? == generate_with_mask(g, "GET", TWEETS, NOW, 7)?
+    assert !copy.is_stale(NOW + REFRESH_AFTER_SEC - 1) && copy.is_stale(NOW + REFRESH_AFTER_SEC)
+    let bad: Result<(), TxIdError> = try import_state(mut copy, "{\"created_at\":1}")
+    assert bad is .Err(TxIdError.BadState { .. })
+    assert copy.is_ready()
+}
+
+test "generate varies its mask between calls in the same second" {
+    let g: TxIdGenerator = TxIdGenerator.new()
+    install(mut g, TxIdState { created_at: NOW, key: KEY_A, animation_key: "29ed30100100", asset_url: "u" })?
+    let ids: Vec<str> = []
+    for _ in 0..8 {
+        let id: str = generate(mut g, "GET", TWEETS, NOW)?
+        assert id.len() == 94 && !id.contains("=")
+        ids.push(id)
+    }
+    ids.sort()
+    ids.dedup()
+    assert ids.len() > 1
+}
+
+test "saved material is loaded back from the store, and a damaged row is ignored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store: leech.store.Store = leech.store.open_memory()?
+        defer leech.store.close(move store)
+        let g: TxIdGenerator = TxIdGenerator.new()
+        assert !load_cached(mut g, mut store)?
+        install(mut g, TxIdState { created_at: NOW, key: KEY_A, animation_key: "29ed30100100", asset_url: "u" })?
+        save_cached(g, mut store)?
+        let copy: TxIdGenerator = TxIdGenerator.new()
+        assert load_cached(mut copy, mut store)?
+        assert generate_with_mask(copy, "GET", TWEETS, NOW, 0)? == generate_with_mask(g, "GET", TWEETS, NOW, 0)?
+        leech.store.set_kv(mut store, STORE_KEY, "{")?
+        let fresh: TxIdGenerator = TxIdGenerator.new()
+        assert !load_cached(mut fresh, mut store)? && !fresh.is_ready()
+    }
+}

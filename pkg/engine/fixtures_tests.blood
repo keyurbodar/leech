@@ -1,0 +1,76 @@
+/// Post and user builders shared by the engine tests.
+namespace leech.engine
+
+/// A fixed key keeps test runs repeatable. Production keys come from the OS.
+priv fn fixture_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = b"leech-test-key-0"
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+/// An available, top-level post by author `a1`.
+priv fn fixture_post(id: str) -> leech.model.Post {
+    leech.model.Post {
+        id: id.clone(),
+        author_id: "a1",
+        author_handle: "alice",
+        author_name: "Alice",
+        text: "post $id",
+        created_at: "",
+        created_at_epoch: 0,
+        lang: .None,
+        conversation_id: id.clone(),
+        in_reply_to_id: .None,
+        in_reply_to_user_id: .None,
+        is_pinned: false,
+        is_retweet: false,
+        retweeted_id: .None,
+        quoted_id: .None,
+        quote_truncated_at_max_depth: false,
+        status: .Available,
+        metrics: leech.model.empty_metrics(),
+        media: [],
+        urls: [],
+        hashtags: [],
+        mentions: [],
+        article: .None,
+        poll: .None,
+        card: .None,
+        source_tier: "pool",
+        fetched_at_ns: 0,
+    }
+}
+
+/// A post by `a1` replying to `parent`, also by `a1`.
+priv fn fixture_self_reply(id: str, parent: str, root: str) -> leech.model.Post {
+    let p = fixture_post(id)
+    p.in_reply_to_id = .Some(parent.clone())
+    p.in_reply_to_user_id = .Some("a1")
+    p.conversation_id = root.clone()
+    p
+}
+
+/// A post quoting `quoted`.
+priv fn fixture_quote(id: str, quoted: str) -> leech.model.Post {
+    let p = fixture_post(id)
+    p.quoted_id = .Some(quoted.clone())
+    p
+}
+
+priv fn fixture_user(id: str, handle: str, fetched_at_ns: i64) -> leech.model.User {
+    leech.model.User {
+        id: id.clone(),
+        handle: handle.clone(),
+        name: handle.clone(),
+        bio: "",
+        avatar_url: .None,
+        banner_url: .None,
+        location: .None,
+        website: .None,
+        verified: false,
+        followers_count: 0,
+        following_count: 0,
+        posts_count: 0,
+        created_at: "",
+        fetched_at_ns,
+    }
+}

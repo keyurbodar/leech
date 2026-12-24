@@ -1,0 +1,197 @@
+/// `leech cookies` and `leech registry`. Nothing here prints a cookie value.
+namespace leech.cli
+
+priv fn load_accounts(path: str) -> Vec<leech.model.CookieAccount>
+    needs { std.sys.Env, std.sys.Fs } fails { CliError }
+{
+    try {
+        leech.config_store.load_cookies(.Some(path.clone()))?
+    } catch {
+        e => fail CliError.Failed { message: "cookies: $e" },
+    }
+}
+
+priv fn store_failure(e: leech.store.StoreError) -> CliError { CliError.Failed { message: "$e" } }
+
+/// Opens the database `cfg` names, creating its directory first.
+priv fn open_store(cfg: leech.config_store.LeechConfig) -> leech.store.Store
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError }
+{
+    let path: str = leech.config_store.expand_tilde(cfg.general.db_path)
+    let dir: str = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail CliError.Failed { message: "$e" } }
+    }
+    try { leech.store.open(path)? } catch { e => fail store_failure(e) }
+}
+
+/// Converts a cookies.json export into the cookies file, refusing to replace one that exists.
+priv fn cookies_import(cfg: leech.config_store.LeechConfig, json_path: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError }
+{
+    let source: str = leech.config_store.expand_tilde(json_path)
+    let target: str = leech.config_store.expand_tilde(cfg.general.cookies_path)
+    let taken: bool = try { std.sys.Fs.exists(target)? } catch { e => fail CliError.Failed { message: "$e" } }
+    if taken {
+        fail CliError.Failed { message: "$target already exists; move it away first, or pass --cookies with a new path" }
+    }
+    let n: u64 = try {
+        leech.config_store.import_cookies_json(source, target)?
+    } catch {
+        e => fail CliError.Failed { message: "$e" },
+    }
+    print_text("Imported $n accounts into $target")?
+}
+
+/// One account's line: ID, state, lanes, then why it is not healthy.
+pub fn account_line(id: str, tasks: [str], health: Option<leech.store.CookieHealthRow>) -> str {
+    let lanes: Vec<str> = []
+    for i in 0..tasks.len() { lanes.push(tasks[i].clone()) }
+    let line: str = "${one_line(id)}  "
+    match health {
+        .Some(row) => {
+            line.push(row.state)
+            line.push("  ${std.text.join(lanes, ",")}")
+            if !row.reason.is_empty() { line.push("  ${one_line(row.reason)}") }
+            if row.consecutive_errors > 0 { line.push("  (${row.consecutive_errors} errors in a row)") }
+        },
+        .None => line.push("unused  ${std.text.join(lanes, ",")}"),
+    }
+    line
+}
+
+priv fn health_of(rows: Vec<leech.store.CookieHealthRow>, id: str) -> Option<leech.store.CookieHealthRow> {
+    for row in rows {
+        if row.id == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn cookies_status(cfg: leech.config_store.LeechConfig)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError }
+{
+    let accounts: Vec<leech.model.CookieAccount> = load_accounts(cfg.general.cookies_path)?
+    let store: leech.store.Store = open_store(cfg)?
+    defer leech.store.close(move store)
+    let rows: Vec<leech.store.CookieHealthRow> = try { leech.store.load_cookie_health(mut store)? } catch { e => fail store_failure(e) }
+    let out: str = ""
+    for a in accounts { out.push("${account_line(a.id, a.tasks, health_of(rows, a.id))}\n") }
+    if out.is_empty() { out.push("No accounts configured.\n") }
+    print_text(out)?
+}
+
+/// Reads one post of the account's own home timeline, which only a live session can do.
+///
+/// The saved health is reset first, or a cookie that was replaced under the same ID would stay
+/// dead forever. When the probe does not reach a verdict, the old health is put back.
+priv fn probe_account(cfg: leech.config_store.LeechConfig, account: leech.model.CookieAccount) -> str
+    needs {
+        leech.transport.Transport,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { CliError }
+{
+    let only_pool: leech.config_store.LeechConfig = cfg.clone()
+    only_pool.fallback.order = ["pool"]
+    let store: leech.store.Store = open_store(cfg)?
+    let reset: Result<Option<leech.store.CookieHealthRow>, leech.store.StoreError> = try reset_health(mut store, account.id)
+    let before: Option<leech.store.CookieHealthRow> = match reset {
+        .Ok(row) => row.clone(),
+        .Err(e) => {
+            leech.store.close(move store)
+            fail store_failure(e)
+        },
+    }
+    let cookies_path: str = leech.config_store.expand_tilde(cfg.general.cookies_path)
+    let engine: leech.engine.Engine = try {
+        leech.engine.Engine.new(only_pool, [account.clone()], move store, .Some(cookies_path))?
+    } catch {
+        e => fail engine_failure(e),
+    }
+    let opts: leech.engine.EngineOptions = leech.engine.EngineOptions.defaults()
+    opts.fresh = true
+    opts.limit = 1
+    opts.max_quote_depth = .Some(0)
+    opts.thread_mode = .Some("off")
+    opts.budget = .Some(1)
+    let problem: str = try {
+        let feed: leech.model.FeedResult = leech.engine.get_feed(mut engine, ["home"], opts)?
+        if feed.posts.is_empty() { feed.meta.warning ?? "X returned an empty timeline" } else { "" }
+    } catch {
+        e => "$e",
+    }
+    leech.engine.Engine.close(move engine)
+    if problem.is_empty() { return "ok" }
+    let after_store: leech.store.Store = open_store(cfg)?
+    defer leech.store.close(move after_store)
+    let rows: Vec<leech.store.CookieHealthRow> = try { leech.store.load_cookie_health(mut after_store)? } catch { e => fail store_failure(e) }
+    if health_of(rows, account.id) is .Some(row) {
+        if row.state != "healthy" { return "${row.state}: ${one_line(row.reason)} ${one_line(problem)}" }
+    }
+    if before is .Some(old) {
+        try { leech.store.save_cookie_health(mut after_store, old)? } catch { e => fail store_failure(e) }
+    }
+    "no verdict: ${one_line(problem)}"
+}
+
+/// Marks the account healthy and returns the health it had.
+priv fn reset_health(mut store: leech.store.Store, id: str) -> Option<leech.store.CookieHealthRow>
+    needs { std.sys.Clock, std.sys.Fs } fails { leech.store.StoreError }
+{
+    let before: Option<leech.store.CookieHealthRow> = health_of(leech.store.load_cookie_health(mut store)?, id)
+    leech.store.save_cookie_health(mut store, leech.store.CookieHealthRow {
+        id: id.clone(),
+        state: "healthy",
+        reason: "",
+        consecutive_errors: 0,
+        backoff_until_ns: 0,
+        updated_at_ns: std.sys.Clock.wall().ns,
+    })?
+    before
+}
+
+priv fn cookies_check(cfg: leech.config_store.LeechConfig) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    let accounts: Vec<leech.model.CookieAccount> = load_accounts(cfg.general.cookies_path)?
+    if accounts.is_empty() { fail CliError.Failed { message: "no accounts configured" } }
+    let bad: u64 = 0
+    for a in accounts {
+        let verdict: str = probe_account(cfg, a)?
+        if verdict != "ok" { bad += 1 }
+        print_text("${one_line(a.id)}  $verdict")?
+    }
+    if bad > 0 { fail CliError.Failed { message: "$bad of ${accounts.len()} accounts did not pass" } }
+}
+
+priv fn registry_sync(cfg: leech.config_store.LeechConfig) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { CliError } {
+    let store: leech.store.Store = open_store(cfg)?
+    defer leech.store.close(move store)
+    let registry: leech.registry.Registry = leech.registry.Registry.new()
+    let report: leech.registry.SyncReport = try {
+        leech.registry.sync_from_github(mut registry, mut store)?
+    } catch {
+        e => fail CliError.Failed { message: "registry: $e" },
+    }
+    if report.ops_updated == 0 && !report.headers_updated {
+        print_text("Registry is already current.")?
+    } else {
+        print_text("Updated ${report.ops_updated} operations.")?
+    }
+}

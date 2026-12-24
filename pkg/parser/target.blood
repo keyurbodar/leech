@@ -1,0 +1,108 @@
+/// Turns what a user types or pastes into the thing it names.
+namespace leech.parser
+
+@derive(Eq, Show)
+pub enum ParsedTarget {
+    PostId { id: str },
+    UserHandle { handle: str },
+    UserId { id: str },
+    ListId { id: str },
+    Home,
+    Bookmarks,
+}
+
+/// Reads a post, article, profile, list, home or bookmarks reference.
+///
+/// Accepts URLs on any host (so `fxtwitter.com` and `nitter` mirrors work), scheme-less URLs,
+/// `@handle`, bare handles, and the prefixes `post:`, `user:` and `list:`. A bare number is a
+/// post id; write `user:123` for a user id. Text that names nothing else is read as a handle.
+pub fn parse_target(raw: str) -> ParsedTarget {
+    let s: str = raw.trim()
+    if s.starts_with("@") { return ParsedTarget.UserHandle(clean_handle(s)) }
+    if is_all_digits(s) { return ParsedTarget.PostId(s) }
+    if s.eq_ignore_ascii_case("home") { return .Home }
+    if s.eq_ignore_ascii_case("bookmarks") { return .Bookmarks }
+    if tagged_id(s, "list:") is .Some(id) { return ParsedTarget.ListId(id.clone()) }
+    if tagged_id(s, "user:") is .Some(id) { return ParsedTarget.UserId(id.clone()) }
+    if tagged_id(s, "post:") is .Some(id) { return ParsedTarget.PostId(id.clone()) }
+    if tagged_id(s, "tweet:") is .Some(id) { return ParsedTarget.PostId(id.clone()) }
+    if s.contains("/") || s.contains(".") { return parse_target_path(s) }
+    ParsedTarget.UserHandle(clean_handle(s))
+}
+
+priv fn parse_target_path(s: str) -> ParsedTarget {
+    let segs: Vec<str> = target_segments(s)
+    for i in 0..segs.len() {
+        let id: str = lead_digits(segs.get_cloned(i + 1) ?? "")
+        if id.is_empty() { continue }
+        let kind: view str = segs[i]
+        if kind.eq_ignore_ascii_case("status") || kind.eq_ignore_ascii_case("statuses")
+            || kind.eq_ignore_ascii_case("article") {
+            return ParsedTarget.PostId(id)
+        }
+        if kind.eq_ignore_ascii_case("lists") { return ParsedTarget.ListId(id) }
+        if kind.eq_ignore_ascii_case("user") && i > 0 { return ParsedTarget.UserId(id) }
+    }
+    if segs.is_empty() && !s.contains("x.com") && !s.contains("twitter.com") {
+        return ParsedTarget.UserHandle(clean_handle(s))
+    }
+    let first: str = segs.get_cloned(0) ?? "home"
+    let second: str = segs.get_cloned(1) ?? ""
+    if first.eq_ignore_ascii_case("home") { return .Home }
+    if first.eq_ignore_ascii_case("i") && second.eq_ignore_ascii_case("bookmarks") { return .Bookmarks }
+    ParsedTarget.UserHandle(clean_handle(first))
+}
+
+/// The non-empty path segments of a URL, without scheme, host, query or fragment.
+priv fn target_segments(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let end: u64 = 0
+    while end < b.len() && b[end] != '?' && b[end] != '#' { end += 1 }
+    let path: str = s[0..end].clone()
+    let has_scheme: bool = path.contains("://")
+    let out: Vec<str> = []
+    let host_pending: bool = true
+    let parts: Vec<str> = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || (has_scheme && i == 0) { continue }
+        let is_host: bool = host_pending && (has_scheme || parts[i].contains("."))
+        host_pending = false
+        if !is_host { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+/// The digits after a case-insensitive `tag`, when nothing else follows it.
+priv fn tagged_id(s: str, tag: str) -> Option<str> {
+    let n: u64 = tag.len()
+    if s.len() <= n || !s.is_char_boundary(n) { return .None }
+    let head: str = s[0..n].clone()
+    if !head.eq_ignore_ascii_case(tag) { return .None }
+    let rest: str = s[n..s.len()].clone()
+    let id: str = rest.trim()
+    if is_all_digits(id) { .Some(id) } else { .None }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !is_digit(b[i]) { return false }
+    }
+    b.len() > 0
+}
+
+priv fn lead_digits(s: str) -> str {
+    let b: [u8] = s
+    let end: u64 = 0
+    while end < b.len() && is_digit(b[end]) { end += 1 }
+    s[0..end].clone()
+}
+
+/// The handle characters after an optional `@`, or the text itself when it has none.
+priv fn clean_handle(s: str) -> str {
+    let b: [u8] = s
+    let from: u64 = if b.len() > 0 && b[0] == '@' { 1 } else { 0 }
+    let end: u64 = from
+    while end < b.len() && (is_alnum(b[end]) || b[end] == '_') { end += 1 }
+    if end == from { s.clone() } else { s[from..end].clone() }
+}

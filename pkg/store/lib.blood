@@ -1,0 +1,574 @@
+namespace leech.store
+
+// Persistent cache and state for leech on `bsqlite` (WAL + FTS5). One `Store` owns one writer
+// connection. Every query touches the pager, so every operation needs `std.sys.Fs`.
+
+/// Highest on-disk schema version this build can read and write.
+pub const SCHEMA_VERSION: i64 = 1
+
+priv const BUSY_TIMEOUT_MS: i64 = 5000
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Open { path: str, message: str },
+    Schema { found: i64, supported: i64 },
+    Query { op: str, message: str },
+}
+
+/// Open database handle. Linear: release it with [[close]].
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
+
+@derive(Eq, Show)
+pub struct SyncCursor {
+    pub target: str
+    pub top_cursor: Option<str>
+    pub bottom_cursor: Option<str>
+    pub newest_id: Option<str>
+    pub oldest_id: Option<str>
+    pub last_synced_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct CookieHealthRow {
+    pub id: str
+    pub state: str
+    pub reason: str
+    pub consecutive_errors: u32
+    pub backoff_until_ns: i64
+    pub updated_at_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct BucketQuotaRow {
+    pub account_id: str
+    pub bucket: str
+    pub limit_val: u32
+    pub remaining: u32
+    pub reset_epoch: i64
+    pub parked_until_ns: i64
+    pub ewma_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct RegistryEntry {
+    pub op_name: str
+    pub query_id: str
+    pub method: str
+    pub features_json: str
+    pub field_toggles_json: str
+    pub etag: str
+    pub fetched_at_ns: i64
+}
+
+// ---- open / close ----
+
+/// Opens (creating when missing) the database at `db_path` in WAL mode and applies the schema.
+/// `db_path` is used as given: expand `~` first.
+pub fn open(db_path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(db_path)? } catch {
+        e => fail StoreError.Open { path: db_path.clone(), message: bsqlite.error_text(e) }
+    }
+    finish_open(move db, db_path, true)?
+}
+
+/// Opens a private in-memory database with the same schema as [[open]].
+pub fn open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch {
+        e => fail StoreError.Open { path: ":memory:", message: bsqlite.error_text(e) }
+    }
+    finish_open(move db, ":memory:", false)?
+}
+
+/// Closes the database and releases its handle.
+pub fn close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn finish_open(move db: bsqlite.Database, path: str, wal: bool) -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let ready: Result<i64, bsqlite.Error> = try prepare_schema(mut db, wal)
+    match ready {
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Open { path: path.clone(), message: bsqlite.error_text(e) }
+        }
+        .Ok(found) => {
+            if found > SCHEMA_VERSION {
+                bsqlite.Database.close(move db)
+                fail StoreError.Schema { found, supported: SCHEMA_VERSION }
+            }
+            Store { db: move db }
+        }
+    }
+}
+
+// Returns the version found on disk. A newer schema is reported untouched.
+priv fn prepare_schema(mut db: bsqlite.Database, wal: bool) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = cell_i64(db.query("PRAGMA user_version")?, 0, 0)
+    if found >= SCHEMA_VERSION {
+        if found == SCHEMA_VERSION && wal { enable_wal(mut db)? }
+        return found
+    }
+    if wal { enable_wal(mut db)? }
+    for ddl in schema_statements() {
+        let _ = db.exec(ddl)?
+    }
+    let _ = db.exec("PRAGMA user_version = $SCHEMA_VERSION")?
+    found
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.query("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+}
+
+priv fn schema_statements() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS posts(rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, author_id TEXT NOT NULL, author_handle TEXT NOT NULL, conversation_id TEXT NOT NULL, created_at_epoch INTEGER NOT NULL, fetched_at_ns INTEGER NOT NULL, search_hash INTEGER NOT NULL, json TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_author_id ON posts(author_id)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_author_handle ON posts(author_handle)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_conversation ON posts(conversation_id)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at_epoch)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_fetched ON posts(fetched_at_ns)",
+        // Contentless: the text already lives in `posts.json`, and rows join back by rowid.
+        "CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5(id, author_handle, text, article_title, article_markdown, content='', contentless_delete=1, tokenize='porter unicode61 remove_diacritics 2')",
+        "CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, handle TEXT NOT NULL, fetched_at_ns INTEGER NOT NULL, json TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_users_handle ON users(handle)",
+        "CREATE INDEX IF NOT EXISTS idx_users_fetched ON users(fetched_at_ns)",
+        "CREATE TABLE IF NOT EXISTS sync_cursors(target TEXT PRIMARY KEY, top_cursor TEXT, bottom_cursor TEXT, newest_id TEXT, oldest_id TEXT, last_synced_ns INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS cookie_health(id TEXT PRIMARY KEY, state TEXT NOT NULL, reason TEXT NOT NULL, consecutive_errors INTEGER NOT NULL, backoff_until_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS bucket_quotas(account_id TEXT NOT NULL, bucket TEXT NOT NULL, limit_val INTEGER NOT NULL, remaining INTEGER NOT NULL, reset_epoch INTEGER NOT NULL, parked_until_ns INTEGER NOT NULL, ewma_ms INTEGER NOT NULL, PRIMARY KEY(account_id, bucket))",
+        "CREATE TABLE IF NOT EXISTS api_registry(op_name TEXT PRIMARY KEY, query_id TEXT NOT NULL, method TEXT NOT NULL, features_json TEXT NOT NULL, field_toggles_json TEXT NOT NULL, etag TEXT NOT NULL, fetched_at_ns INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS kv_meta(key TEXT PRIMARY KEY, val TEXT NOT NULL)",
+    ]
+}
+
+// ---- row helpers ----
+
+priv fn query_error(op: str, e: bsqlite.Error) -> StoreError {
+    StoreError.Query { op: op.clone(), message: bsqlite.error_text(e) }
+}
+
+priv fn run_query(mut s: Store, op: str, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try { s.db.query_params(sql, params)? } catch { e => fail query_error(op, e) }
+}
+
+priv fn run_write(mut s: Store, op: str, sql: str, params: [bsqlite.OwnedVal]) -> () needs { std.sys.Fs } fails { StoreError } {
+    let _ = try { s.db.exec_params(sql, params)? } catch { e => fail query_error(op, e) }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rs.cell(row, col) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+priv fn cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    v.as_str()
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    cell_opt_str(rs, row, col) ?? ""
+}
+
+priv fn opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    if o is .Some(v) { bsqlite.OwnedVal.text(v) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn u64_to_sql(n: u64) -> i64 {
+    if n > 9223372036854775807u64 { std.i64.MAX } else { n.to_i64() }
+}
+
+// A row whose JSON no longer matches the model is a cache miss: the next fetch rewrites it.
+priv fn cell_post(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<leech.model.Post> {
+    let .Some(text) = cell_opt_str(rs, row, col) else { return .None }
+    try { Option.Some(std.json.decode<leech.model.Post>(text)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn cell_user(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<leech.model.User> {
+    let .Some(text) = cell_opt_str(rs, row, col) else { return .None }
+    try { Option.Some(std.json.decode<leech.model.User>(text)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+// Oldest acceptable `fetched_at_ns`; a negative `max_age_ns` accepts any age.
+priv fn freshness_floor(max_age_ns: i64, now_ns: i64) -> i64 {
+    if max_age_ns < 0 { return std.i64.MIN }
+    std.i64.saturating_sub(now_ns, max_age_ns)
+}
+
+// ---- posts ----
+
+/// Upserts `posts` and their search index in one transaction: either all land or none do. A copy
+/// older than the cached one (by `fetched_at_ns`) and a post without an id are skipped.
+pub fn upsert_posts_batch(mut s: Store, posts: [leech.model.Post]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if posts.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for p in posts {
+                if p.id.len() > 0 { write_post(mut tx, p)? }
+            }
+        })?
+    } catch { e => fail query_error("upsert_posts_batch", e) }
+}
+
+priv fn write_post(mut db: bsqlite.Database, p: leech.model.Post) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let title: str = if p.article is .Some(a) { a.title.clone() } else { "" }
+    let markdown: str = if p.article is .Some(a) { a.markdown.clone() } else { "" }
+    let handle = std.text.ascii_lower_str(p.author_handle)
+    let hash = search_hash(handle, p.text, title, markdown)
+
+    let old = db.query_params("SELECT search_hash, fetched_at_ns FROM posts WHERE id = ?1", [bsqlite.OwnedVal.text(p.id)])?
+    let known = old.len() > 0
+    if known && cell_i64(old, 0, 1) > p.fetched_at_ns { return }
+
+    let row = db.returning_params(
+        "INSERT INTO posts(id, author_id, author_handle, conversation_id, created_at_epoch, fetched_at_ns, search_hash, json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET author_id = excluded.author_id, author_handle = excluded.author_handle, conversation_id = excluded.conversation_id, created_at_epoch = excluded.created_at_epoch, fetched_at_ns = excluded.fetched_at_ns, search_hash = excluded.search_hash, json = excluded.json RETURNING rid",
+        [
+            bsqlite.OwnedVal.text(p.id),
+            bsqlite.OwnedVal.text(p.author_id),
+            bsqlite.OwnedVal.text(handle),
+            bsqlite.OwnedVal.text(p.conversation_id),
+            bsqlite.OwnedVal.Int(p.created_at_epoch),
+            bsqlite.OwnedVal.Int(p.fetched_at_ns),
+            bsqlite.OwnedVal.Int(hash),
+            bsqlite.OwnedVal.text(std.json.encode<leech.model.Post>(p)),
+        ],
+    )?
+    // Most refreshes only move metrics, so the index is rewritten only when its text changed.
+    if known && cell_i64(old, 0, 0) == hash { return }
+    let rid = cell_i64(row, 0, 0)
+    if known {
+        let _ = db.exec_params("DELETE FROM posts_fts WHERE rowid = ?1", [bsqlite.OwnedVal.Int(rid)])?
+    }
+    let _ = db.exec_params(
+        "INSERT INTO posts_fts(rowid, id, author_handle, text, article_title, article_markdown) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            bsqlite.OwnedVal.Int(rid),
+            bsqlite.OwnedVal.text(p.id),
+            bsqlite.OwnedVal.text(handle),
+            bsqlite.OwnedVal.text(p.text),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(markdown),
+        ],
+    )?
+}
+
+// Length prefixes keep text from sliding between columns without changing the hash.
+priv fn search_hash(handle: str, text: str, title: str, markdown: str) -> i64 {
+    let buf: str = "${handle.len()}:$handle${text.len()}:$text${title.len()}:$title${markdown.len()}:$markdown"
+    std.hash.xxh64(buf, 0).to_i64()
+}
+
+/// The cached post `id`, when fetched within `max_age_ns` of `now_ns` (negative: any age).
+pub fn get_post(mut s: Store, id: str, max_age_ns: i64, now_ns: i64) -> Option<leech.model.Post> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "get_post", "SELECT json FROM posts WHERE id = ?1 AND fetched_at_ns >= ?2", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.Int(freshness_floor(max_age_ns, now_ns)),
+    ])?
+    cell_post(rs, 0, 0)
+}
+
+/// Cached posts for `ids` at any age, in the order asked for. Missing ids are left out.
+pub fn get_posts_by_ids(mut s: Store, ids: [str]) -> Vec<leech.model.Post> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<leech.model.Post> = []
+    for id in ids {
+        let rs = run_query(mut s, "get_posts_by_ids", "SELECT json FROM posts WHERE id = ?1", [bsqlite.OwnedVal.text(id)])?
+        if cell_post(rs, 0, 0) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Full-text search over cached posts, newest first. Terms must all match; `"a b"` is a phrase
+/// and `term*` a prefix. Any input is safe, and one with no searchable text finds nothing.
+pub fn search_fts(mut s: Store, query: str, limit: u64) -> Vec<leech.model.Post> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<leech.model.Post> = []
+    let expr = fts_match_expr(query)
+    if expr.len() == 0 || limit == 0 { return out }
+    let rs = run_query(
+        mut s,
+        "search_fts",
+        "SELECT p.json FROM posts p JOIN posts_fts f ON p.rid = f.rowid WHERE posts_fts MATCH ?1 ORDER BY p.created_at_epoch DESC, p.rid DESC LIMIT ?2",
+        [bsqlite.OwnedVal.text(expr), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+    )?
+    for row in 0u64..rs.len() {
+        if cell_post(rs, row, 0) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+// Quotes every term, so operators and punctuation in user text reach FTS5 as plain words. Terms
+// never contain a quote, because quotes are what split them.
+priv fn fts_match_expr(query: str) -> str {
+    let q: [u8] = query
+    let n: u64 = query.len()
+    let out: str = ""
+    let at: u64 = 0
+    while at < n {
+        if q[at] <= ' ' {
+            at += 1
+            continue
+        }
+        let phrase = q[at] == '"'
+        if phrase { at += 1 }
+        let start = at
+        while at < n && q[at] != '"' && (phrase || q[at] > ' ') { at += 1 }
+        let end = at
+        if phrase && at < n { at += 1 }
+        let prefix = false
+        if !phrase {
+            while end > start && q[end - 1] == '*' {
+                end -= 1
+                prefix = true
+            }
+        }
+        if end > start {
+            if out.len() > 0 { out.push(" ") }
+            out.push("\"")
+            out.push(query[start..end])
+            out.push(if prefix { "\"*" } else { "\"" })
+        }
+    }
+    out
+}
+
+// ---- users ----
+
+/// Upserts `users` in one transaction, skipping copies older than the cached one.
+pub fn upsert_users_batch(mut s: Store, users: [leech.model.User]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if users.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for u in users {
+                if u.id.len() > 0 { write_user(mut tx, u)? }
+            }
+        })?
+    } catch { e => fail query_error("upsert_users_batch", e) }
+}
+
+priv fn write_user(mut db: bsqlite.Database, u: leech.model.User) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO users(id, handle, fetched_at_ns, json) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET handle = excluded.handle, fetched_at_ns = excluded.fetched_at_ns, json = excluded.json WHERE excluded.fetched_at_ns >= users.fetched_at_ns",
+        [
+            bsqlite.OwnedVal.text(u.id),
+            bsqlite.OwnedVal.text(std.text.ascii_lower_str(u.handle)),
+            bsqlite.OwnedVal.Int(u.fetched_at_ns),
+            bsqlite.OwnedVal.text(std.json.encode<leech.model.User>(u)),
+        ],
+    )?
+}
+
+/// The cached user with `handle` (any case, optional leading `@`), under the age rule of
+/// [[get_post]]. When a handle changed hands, the most recently fetched owner wins.
+pub fn get_user_by_handle(mut s: Store, handle: str, max_age_ns: i64, now_ns: i64) -> Option<leech.model.User> needs { std.sys.Fs } fails { StoreError } {
+    let bare: str = handle.strip_prefix("@") ?? handle.clone()
+    let rs = run_query(mut s, "get_user_by_handle", "SELECT json FROM users WHERE handle = ?1 AND fetched_at_ns >= ?2 ORDER BY fetched_at_ns DESC LIMIT 1", [
+        bsqlite.OwnedVal.text(std.text.ascii_lower_str(bare)),
+        bsqlite.OwnedVal.Int(freshness_floor(max_age_ns, now_ns)),
+    ])?
+    cell_user(rs, 0, 0)
+}
+
+/// The cached user `id`, under the age rule of [[get_post]].
+pub fn get_user_by_id(mut s: Store, id: str, max_age_ns: i64, now_ns: i64) -> Option<leech.model.User> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "get_user_by_id", "SELECT json FROM users WHERE id = ?1 AND fetched_at_ns >= ?2", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.Int(freshness_floor(max_age_ns, now_ns)),
+    ])?
+    cell_user(rs, 0, 0)
+}
+
+// ---- sync cursors ----
+
+/// Orders decimal snowflake ids by value without parsing them, so ids of any width compare.
+pub fn snowflake_cmp(a: str, b: str) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.text.cmp(a, b)
+}
+
+pub fn get_sync_cursor(mut s: Store, target: str) -> Option<SyncCursor> needs { std.sys.Fs } fails { StoreError } {
+    try { read_sync_cursor(mut s.db, target)? } catch { e => fail query_error("get_sync_cursor", e) }
+}
+
+priv fn read_sync_cursor(mut db: bsqlite.Database, target: str) -> Option<SyncCursor> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT top_cursor, bottom_cursor, newest_id, oldest_id, last_synced_ns FROM sync_cursors WHERE target = ?1", [bsqlite.OwnedVal.text(target)])?
+    if rs.len() == 0 { return .None }
+    Option.Some(SyncCursor {
+        target: target.clone(),
+        top_cursor: cell_opt_str(rs, 0, 0),
+        bottom_cursor: cell_opt_str(rs, 0, 1),
+        newest_id: cell_opt_str(rs, 0, 2),
+        oldest_id: cell_opt_str(rs, 0, 3),
+        last_synced_ns: cell_i64(rs, 0, 4),
+    })
+}
+
+/// Saves `cur`. Watermarks only widen: `newest_id` and `last_synced_ns` never move back and
+/// `oldest_id` never moves forward, whatever order syncs finish in. Page cursors are replaced.
+pub fn upsert_sync_cursor(mut s: Store, cur: SyncCursor) -> () needs { std.sys.Fs } fails { StoreError } {
+    try {
+        // One transaction, so a concurrent process cannot slip a wider watermark in between.
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| { merge_sync_cursor(mut tx, cur)? })?
+    } catch { e => fail query_error("upsert_sync_cursor", e) }
+}
+
+priv fn merge_sync_cursor(mut db: bsqlite.Database, cur: SyncCursor) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let newest: Option<str> = cur.newest_id.clone()
+    let oldest: Option<str> = cur.oldest_id.clone()
+    let synced: i64 = cur.last_synced_ns
+    if read_sync_cursor(mut db, cur.target)? is .Some(old) {
+        newest = widest_id(old.newest_id, cur.newest_id, true)
+        oldest = widest_id(old.oldest_id, cur.oldest_id, false)
+        if old.last_synced_ns > synced { synced = old.last_synced_ns }
+    }
+    let _ = db.exec_params(
+        "INSERT INTO sync_cursors(target, top_cursor, bottom_cursor, newest_id, oldest_id, last_synced_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(target) DO UPDATE SET top_cursor = excluded.top_cursor, bottom_cursor = excluded.bottom_cursor, newest_id = excluded.newest_id, oldest_id = excluded.oldest_id, last_synced_ns = excluded.last_synced_ns",
+        [
+            bsqlite.OwnedVal.text(cur.target),
+            opt_text(cur.top_cursor),
+            opt_text(cur.bottom_cursor),
+            opt_text(newest),
+            opt_text(oldest),
+            bsqlite.OwnedVal.Int(synced),
+        ],
+    )?
+}
+
+priv fn widest_id(a: Option<str>, b: Option<str>, want_max: bool) -> Option<str> {
+    let .Some(x) = a else { return b.clone() }
+    let .Some(y) = b else { return a.clone() }
+    let a_is_larger = snowflake_cmp(x, y) is .Greater
+    if a_is_larger == want_max { a.clone() } else { b.clone() }
+}
+
+// ---- cookie health and quotas ----
+
+pub fn load_cookie_health(mut s: Store) -> Vec<CookieHealthRow> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "load_cookie_health", "SELECT id, state, reason, consecutive_errors, backoff_until_ns, updated_at_ns FROM cookie_health ORDER BY id", [])?
+    let out: Vec<CookieHealthRow> = []
+    for row in 0u64..rs.len() {
+        out.push(CookieHealthRow {
+            id: cell_str(rs, row, 0),
+            state: cell_str(rs, row, 1),
+            reason: cell_str(rs, row, 2),
+            consecutive_errors: cell_i64(rs, row, 3).to_u32(),
+            backoff_until_ns: cell_i64(rs, row, 4),
+            updated_at_ns: cell_i64(rs, row, 5),
+        })
+    }
+    out
+}
+
+pub fn save_cookie_health(mut s: Store, row: CookieHealthRow) -> () needs { std.sys.Fs } fails { StoreError } {
+    run_write(
+        mut s,
+        "save_cookie_health",
+        "INSERT INTO cookie_health(id, state, reason, consecutive_errors, backoff_until_ns, updated_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET state = excluded.state, reason = excluded.reason, consecutive_errors = excluded.consecutive_errors, backoff_until_ns = excluded.backoff_until_ns, updated_at_ns = excluded.updated_at_ns",
+        [
+            bsqlite.OwnedVal.text(row.id),
+            bsqlite.OwnedVal.text(row.state),
+            bsqlite.OwnedVal.text(row.reason),
+            bsqlite.OwnedVal.Int(row.consecutive_errors.to_i64()),
+            bsqlite.OwnedVal.Int(row.backoff_until_ns),
+            bsqlite.OwnedVal.Int(row.updated_at_ns),
+        ],
+    )?
+}
+
+pub fn load_bucket_quotas(mut s: Store) -> Vec<BucketQuotaRow> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "load_bucket_quotas", "SELECT account_id, bucket, limit_val, remaining, reset_epoch, parked_until_ns, ewma_ms FROM bucket_quotas ORDER BY account_id, bucket", [])?
+    let out: Vec<BucketQuotaRow> = []
+    for row in 0u64..rs.len() {
+        out.push(BucketQuotaRow {
+            account_id: cell_str(rs, row, 0),
+            bucket: cell_str(rs, row, 1),
+            limit_val: cell_i64(rs, row, 2).to_u32(),
+            remaining: cell_i64(rs, row, 3).to_u32(),
+            reset_epoch: cell_i64(rs, row, 4),
+            parked_until_ns: cell_i64(rs, row, 5),
+            ewma_ms: cell_i64(rs, row, 6).to_u64(),
+        })
+    }
+    out
+}
+
+pub fn save_bucket_quota(mut s: Store, row: BucketQuotaRow) -> () needs { std.sys.Fs } fails { StoreError } {
+    run_write(
+        mut s,
+        "save_bucket_quota",
+        "INSERT INTO bucket_quotas(account_id, bucket, limit_val, remaining, reset_epoch, parked_until_ns, ewma_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(account_id, bucket) DO UPDATE SET limit_val = excluded.limit_val, remaining = excluded.remaining, reset_epoch = excluded.reset_epoch, parked_until_ns = excluded.parked_until_ns, ewma_ms = excluded.ewma_ms",
+        [
+            bsqlite.OwnedVal.text(row.account_id),
+            bsqlite.OwnedVal.text(row.bucket),
+            bsqlite.OwnedVal.Int(row.limit_val.to_i64()),
+            bsqlite.OwnedVal.Int(row.remaining.to_i64()),
+            bsqlite.OwnedVal.Int(row.reset_epoch),
+            bsqlite.OwnedVal.Int(row.parked_until_ns),
+            bsqlite.OwnedVal.Int(u64_to_sql(row.ewma_ms)),
+        ],
+    )?
+}
+
+// ---- API registry and key/value metadata ----
+
+pub fn get_registry_entry(mut s: Store, op_name: str) -> Option<RegistryEntry> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "get_registry_entry", "SELECT query_id, method, features_json, field_toggles_json, etag, fetched_at_ns FROM api_registry WHERE op_name = ?1", [bsqlite.OwnedVal.text(op_name)])?
+    if rs.len() == 0 { return .None }
+    Option.Some(RegistryEntry {
+        op_name: op_name.clone(),
+        query_id: cell_str(rs, 0, 0),
+        method: cell_str(rs, 0, 1),
+        features_json: cell_str(rs, 0, 2),
+        field_toggles_json: cell_str(rs, 0, 3),
+        etag: cell_str(rs, 0, 4),
+        fetched_at_ns: cell_i64(rs, 0, 5),
+    })
+}
+
+/// Upserts `entries` in one transaction.
+pub fn upsert_registry_entries(mut s: Store, entries: [RegistryEntry]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if entries.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for e in entries { write_registry_entry(mut tx, e)? }
+        })?
+    } catch { e => fail query_error("upsert_registry_entries", e) }
+}
+
+priv fn write_registry_entry(mut db: bsqlite.Database, e: RegistryEntry) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO api_registry(op_name, query_id, method, features_json, field_toggles_json, etag, fetched_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(op_name) DO UPDATE SET query_id = excluded.query_id, method = excluded.method, features_json = excluded.features_json, field_toggles_json = excluded.field_toggles_json, etag = excluded.etag, fetched_at_ns = excluded.fetched_at_ns",
+        [
+            bsqlite.OwnedVal.text(e.op_name),
+            bsqlite.OwnedVal.text(e.query_id),
+            bsqlite.OwnedVal.text(e.method),
+            bsqlite.OwnedVal.text(e.features_json),
+            bsqlite.OwnedVal.text(e.field_toggles_json),
+            bsqlite.OwnedVal.text(e.etag),
+            bsqlite.OwnedVal.Int(e.fetched_at_ns),
+        ],
+    )?
+}
+
+pub fn get_kv(mut s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "get_kv", "SELECT val FROM kv_meta WHERE key = ?1", [bsqlite.OwnedVal.text(key)])?
+    cell_opt_str(rs, 0, 0)
+}
+
+pub fn set_kv(mut s: Store, key: str, val: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    run_write(mut s, "set_kv", "INSERT INTO kv_meta(key, val) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET val = excluded.val", [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(val),
+    ])?
+}
+
+/// Row counts as `(cached_posts, cached_users, registry_ops)`.
+pub fn stats(mut s: Store) -> (u64, u64, u64) needs { std.sys.Fs } fails { StoreError } {
+    let posts = run_query(mut s, "stats", "SELECT count(*) FROM posts", [])?
+    let users = run_query(mut s, "stats", "SELECT count(*) FROM users", [])?
+    let ops = run_query(mut s, "stats", "SELECT count(*) FROM api_registry", [])?
+    (cell_i64(posts, 0, 0).to_u64(), cell_i64(users, 0, 0).to_u64(), cell_i64(ops, 0, 0).to_u64())
+}

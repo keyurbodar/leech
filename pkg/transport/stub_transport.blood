@@ -1,0 +1,95 @@
+/// A scripted `Transport` for tests: no sockets, no clock, the same answers every run.
+namespace leech.transport
+
+/// What a [[StubRoute]] answers with.
+@derive(Eq, Show)
+pub enum StubReply {
+    Respond { response: HttpResponse },
+    Refuse { error: TransportError },
+}
+
+/// Answers a request whose URL contains `url_contains`.
+@derive(Eq, Show)
+pub struct StubRoute {
+    pub url_contains: str
+    pub reply: StubReply
+}
+
+/// A route answering `status` with `headers` and `body`.
+pub fn StubRoute.respond(url_contains: str, status: u16, move headers: Vec<Header>, body: str) -> StubRoute {
+    StubRoute {
+        url_contains: url_contains.clone(),
+        reply: StubReply.Respond {
+            response: HttpResponse { status, headers: move headers, body: body.clone(), latency_ms: 0 },
+        },
+    }
+}
+
+/// A route failing with `error`.
+pub fn StubRoute.refuse(url_contains: str, move error: TransportError) -> StubRoute {
+    StubRoute { url_contains: url_contains.clone(), reply: StubReply.Refuse { error: move error } }
+}
+
+/// Inspects the [[StubTransport]] provided beside it.
+pub service StubTransportCtrl {
+    /// Every request sent so far, in order.
+    fn requests() -> Vec<HttpRequest>;
+    /// Adds a route after the ones already there.
+    fn add_route(route: StubRoute);
+}
+
+priv struct StubState {
+    priv routes: Vec<StubRoute>,
+    priv used: Vec<bool>,
+    priv requests: Vec<HttpRequest>,
+}
+
+priv fn stub_store_new(move routes: Vec<StubRoute>) -> std.sync.Shared<std.sync.Mutex<StubState>> {
+    let used: Vec<bool> = Vec.filled<bool>(routes.len(), false)
+    std.sync.Shared.new_mutex<StubState>(StubState { routes: move routes, used: move used, requests: [] })
+}
+
+priv fn stub_reply(mut st: StubState, req: HttpRequest) -> StubReply {
+    st.requests.push(req.clone())
+    let hit: Option<u64> = .None
+    for i in 0..st.routes.len() {
+        if !req.url.contains(st.routes[i].url_contains) { continue }
+        hit = .Some(i)
+        if !st.used[i] { break }
+    }
+    let .Some(at) = hit else {
+        return StubReply.Refuse { error: TransportError.Network { message: "no stub route for ${req.url}" } }
+    }
+    st.used[at] = true
+    st.routes[at].reply.clone()
+}
+
+priv fn stub_send(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: HttpRequest) -> HttpResponse fails { TransportError } {
+    let reply: StubReply = std.sync.Shared.with_mutex(store) { mut st => stub_reply(mut st, req) }
+    match move reply {
+        StubReply.Respond { response } => response,
+        StubReply.Refuse { error } => fail error,
+    }
+}
+
+/// `Transport` that answers from `routes`.
+///
+/// The first matching route not used yet answers, so listing the same URL twice scripts a sequence.
+/// Once every match is used, the last one keeps answering. A request nothing matches fails with
+/// `TransportError.Network`.
+pub layer StubTransport(move routes: Vec<StubRoute>): Transport, StubTransportCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<StubState>> = stub_store_new(move routes)
+
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        stub_send(store, req)?
+    }
+    fn requests() -> Vec<HttpRequest> {
+        std.sync.Shared.with_mutex(store) { mut st => st.requests.clone() }
+    }
+    fn add_route(route: StubRoute) {
+        std.sync.Shared.with_mutex(store) { mut st =>
+            st.routes.push(route.clone())
+            st.used.push(false)
+        }
+    }
+}

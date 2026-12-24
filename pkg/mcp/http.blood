@@ -1,0 +1,263 @@
+/// The HTTP transport: `POST /mcp` answers over a short SSE stream, and `GET /events` (or
+/// `GET /mcp`) stays open for server notifications.
+///
+/// All HTTP clients share one session, and engine calls run one at a time on the serving loop.
+/// There is no authentication: listen on loopback only.
+namespace leech.mcp
+
+/// The largest request body accepted.
+priv const MAX_BODY_BYTES: u64 = 4_194_304
+
+/// The most response bytes held for one client that reads slowly.
+priv const MAX_RESPONSE_QUEUE: u64 = 33_554_432
+
+priv const MAX_CONNECTIONS: u64 = 64
+priv const LISTENER_HEARTBEAT_MS: u64 = 15_000
+priv const TICK_MS: u64 = 250
+
+/// How the gate treats one request, decided from its method, path and headers alone.
+@derive(Copy, Eq, Show)
+pub enum HttpRoute {
+    /// Run the body as JSON-RPC.
+    Message,
+    /// Keep the connection open for notifications.
+    Listen,
+    /// Refuse with this status.
+    Refuse { status: u16 },
+}
+
+/// Whether `origin` is a page served from this machine. Browsers send `Origin` on cross-site
+/// requests, so refusing the rest stops a web page from driving a local server.
+pub fn is_local_origin(origin: str) -> bool {
+    let rest: str = if origin.starts_with("http://") {
+        origin[7..].clone()
+    } else if origin.starts_with("https://") {
+        origin[8..].clone()
+    } else {
+        return false
+    }
+    let hosts: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
+    for i in 0..hosts.len() {
+        if rest == hosts[i] || rest.starts_with("${hosts[i]}:") { return true }
+    }
+    false
+}
+
+/// Whether `addr` (`host:port`) is reachable only from this machine.
+pub fn is_loopback_addr(addr: str) -> bool {
+    addr.starts_with("127.") || addr.starts_with("[::1]:") || addr.starts_with("localhost:")
+}
+
+/// Picks the route for one request. Missing headers are empty strings.
+pub fn route_request(is_post: bool, is_get: bool, path: str, accept: str, origin: str) -> HttpRoute {
+    if !origin.is_empty() && !is_local_origin(origin) { return HttpRoute.Refuse { status: 403 } }
+    if path != "/mcp" && path != "/events" { return HttpRoute.Refuse { status: 404 } }
+    let takes_stream: bool = accept.is_empty() || accept.contains("text/event-stream") || accept.contains("*/*")
+    if is_post && path == "/mcp" {
+        return if takes_stream { .Message } else { HttpRoute.Refuse { status: 406 } }
+    }
+    if is_get { return if takes_stream { .Listen } else { HttpRoute.Refuse { status: 406 } } }
+    HttpRoute.Refuse { status: 405 }
+}
+
+/// One accepted `POST /mcp` that still needs its answer.
+priv struct PendingPost {
+    id: http.ConnId
+    payload: Vec<u8>
+}
+
+/// The pure request gate. It records work for the loop, which may perform effects.
+priv struct Gate {
+    pending: Vec<PendingPost>
+    notifications: Vec<Vec<u8>>
+    listeners: Vec<http.ConnId>
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    try {
+        let span: std.bytes.Span = http.header(rx, head, name)?
+        http.text(rx, span.off.to_u64(), span.off.to_u64() + span.len.to_u64())?
+    } catch {
+        NotFound {} => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn route_head(head: http.RequestHead, rx: [u8]) -> HttpRoute {
+    route_request(
+        head.method is .Post,
+        head.method is .Get,
+        http.path(rx, head),
+        header_text(rx, head, "accept"),
+        header_text(rx, head, "origin"),
+    )
+}
+
+impl http.StreamHandler for Gate {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        // Refuse before the body is read. The connection then closes, since the body is unread.
+        if route_head(head, rx) is .Refuse { status } {
+            http.write_bytes_response(mut tx, status, "text/plain", [], date, true)
+            return false
+        }
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        match route_head(req.head, rx) {
+            .Message => {
+                let from: u64 = req.body.off.to_u64()
+                let payload: Vec<u8> = []
+                payload.push_bytes(rx[from..from + req.body.len.to_u64()])
+                if is_notification(payload) {
+                    h.notifications.push(payload)
+                    http.write_bytes_response(mut tx, 202, "text/plain", [], date, close)
+                    return .Respond
+                }
+                h.pending.push(PendingPost { id, payload })
+                http.StreamAction.StartSse { config: http.SseConfig { max_queue_bytes: MAX_RESPONSE_QUEUE } }
+            },
+            .Listen => {
+                h.listeners.push(id)
+                http.StreamAction.StartSse { config: http.SseConfig { heartbeat_ms: LISTENER_HEARTBEAT_MS } }
+            },
+            .Refuse { status } => {
+                http.write_bytes_response(mut tx, status, "text/plain", [], date, close)
+                .Respond
+            },
+        }
+    }
+
+    fn on_stream_close(mut h: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        let _ = reason
+        h.listeners = without_conn(h.listeners, id)
+    }
+
+    // The gate never answers `UpgradeDetach`, so this cannot run.
+    fn on_upgrade_detach(mut h: Self, move detached: http.DetachedConn) {
+        let _ = http.DetachedConn.into_raw(move detached)
+    }
+}
+
+priv fn without_conn(conns: [http.ConnId], gone: http.ConnId) -> Vec<http.ConnId> {
+    let out: Vec<http.ConnId> = []
+    for i in 0..conns.len() {
+        if conns[i] != gone { out.push(conns[i]) }
+    }
+    out
+}
+
+/// Why the HTTP server could not run.
+@derive(Eq, Show)
+pub enum ServeError {
+    BadAddress { addr: str },
+    Io { message: str },
+}
+
+/// Serves MCP over HTTP on `listen_addr` (`host:port`) until the enclosing scope is cancelled.
+/// Script paths in `cfg.schedules` must already be expanded.
+pub fn run_http(
+    mut engine: leech.engine.Engine,
+    listen_addr: str,
+    cfg: leech.config_store.LeechConfig,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { ServeError } {
+    let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(listen_addr)?) } catch { _ => .None }
+    let .Some(addr) = parsed else { fail ServeError.BadAddress { addr: listen_addr.clone() } }
+    if !is_loopback_addr(listen_addr) {
+        std.sys.Stdio.eprintln("leech mcp: warning: $listen_addr is reachable from other machines and has no authentication")
+    }
+    try {
+        serve_http(mut engine, addr, cfg)?
+    } catch {
+        e => fail ServeError.Io { message: "$e" },
+    }
+}
+
+priv fn serve_http(
+    mut engine: leech.engine.Engine,
+    addr: std.sys.SocketAddr,
+    cfg: leech.config_store.LeechConfig,
+) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor: http.Reactor = http.Reactor.open(http.Config { max_body: MAX_BODY_BYTES }, raw, MAX_CONNECTIONS)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let gate = Gate { pending: [], notifications: [], listeners: [] }
+    let closing: Vec<http.ConnId> = []
+    let session: Session = Session.new(watch_names(cfg))
+    let background: Background = Background.start(cfg)
+    std.sys.Stdio.eprintln("leech mcp: listening on http://${addr.text()}/mcp")
+    while !std.tasks.scope_cancelled() {
+        let before: http.Now = date.now()
+        reactor.wait_capped(before.ms, TICK_MS)?
+        reactor.dispatch_stream_sockets(sockets, mut gate, date.now())?
+        // Notifications first, so a cancellation overtakes the request it names.
+        for payload in move std.mem.replace<Vec<Vec<u8>>>(mut gate.notifications, []) {
+            let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = session.respond(payload, mut unused)
+        }
+        for post in move std.mem.replace<Vec<PendingPost>>(mut gate.pending, []) {
+            let cancelled: bool = if request_id(post.payload) is .Some(id) { session.take_cancelled(id) } else { false }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if cancelled || !handle_message(mut session, mut engine, cfg, post.payload, mut out) {
+                let _ = reactor.close_stream_sockets(sockets, post.id)
+                continue
+            }
+            let text: str = out.into_str_lossy()
+            match reactor.push_sse_sockets(sockets, post.id, "message", "", text, date.now().ms) {
+                .Sent => { let _ = reactor.close_stream_sockets(sockets, post.id) },
+                // Closing now would cut off the bytes still queued.
+                .Queued => closing.push(post.id),
+                .Overflow | .Stale | .Closed => (),
+            }
+        }
+        session.clear_cancelled()
+        let still: Vec<http.ConnId> = []
+        for id in closing {
+            match reactor.stream_queued(id) {
+                .Some(0) => { let _ = reactor.close_stream_sockets(sockets, id) },
+                .Some(_) => still.push(id),
+                .None => (),
+            }
+        }
+        closing = still
+        for event in background.tick(mut engine) {
+            session.record_event(event)
+            if !cfg.mcp.emit_events { continue }
+            for message in event_messages(session, event) {
+                // A listener that cannot keep up is dropped by the reactor, which tells the gate.
+                for id in gate.listeners {
+                    let _ = reactor.push_sse_sockets(sockets, id, "message", "", message, date.now().ms)
+                }
+            }
+        }
+    }
+}

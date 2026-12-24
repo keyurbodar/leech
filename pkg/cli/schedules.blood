@@ -1,0 +1,102 @@
+/// `leech schedule` and `leech daemon`.
+namespace leech.cli
+
+/// Longest sleep between looks at the clock, so a suspended machine catches up soon after waking.
+priv const MAX_SLEEP_MS: i64 = 30_000
+
+priv fn new_scheduler(cfg: leech.config_store.LeechConfig) -> leech.automation.Scheduler
+    needs { std.sys.Clock } fails { CliError }
+{
+    try {
+        leech.automation.Scheduler.new(cfg.schedules, std.sys.Clock.wall().ns)?
+    } catch {
+        e => fail CliError.Failed { message: "schedules: $e" },
+    }
+}
+
+/// One schedule's line: name, cron, strategy and next run.
+pub fn schedule_line(v: leech.automation.ScheduleView) -> str {
+    let next: str = match v.next_run_ns {
+        .Some(ns) => std.time.format_rfc3339(std.time.Timestamp { ns }),
+        .None => "never",
+    }
+    "${one_line(v.name)}  ${one_line(v.cron)}  ${v.strategy}  next: $next"
+}
+
+/// One event's line: topic, summary and resource.
+pub fn event_line(e: leech.automation.AutomationEvent) -> str {
+    "${one_line(e.topic)}: ${one_line(e.summary)} (${one_line(e.resource_uri)})"
+}
+
+priv fn schedule_list(cfg: leech.config_store.LeechConfig)
+    needs { std.sys.Clock, std.sys.Stdio } fails { CliError }
+{
+    let scheduler: leech.automation.Scheduler = new_scheduler(cfg)?
+    let out: str = ""
+    for v in scheduler.views() { out.push("${schedule_line(v)}\n") }
+    if out.is_empty() { out.push("No schedules configured.\n") }
+    print_text(out)?
+}
+
+/// Prints events on stdout and script logs on stderr.
+priv fn print_events(events: [leech.automation.AutomationEvent], logs: Vec<str>)
+    needs { std.sys.Stdio } fails { CliError }
+{
+    for line in logs { std.sys.Stdio.eprintln(one_line(line)) }
+    for i in 0..events.len() { print_text(event_line(events[i]))? }
+}
+
+priv fn schedule_run(cfg: leech.config_store.LeechConfig, name: str) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    let scheduler: leech.automation.Scheduler = new_scheduler(cfg)?
+    let engine: leech.engine.Engine = open_engine(cfg)?
+    defer leech.engine.Engine.close(move engine)
+    let events: Vec<leech.automation.AutomationEvent> = try {
+        scheduler.run_by_name(mut engine, name)?
+    } catch {
+        e => fail CliError.Failed { message: "schedule $name: $e" },
+    }
+    print_events(events, scheduler.take_logs())?
+    if events.is_empty() { print_text("$name: nothing new")? }
+}
+
+/// Runs schedules as they come due, until the process is stopped.
+priv fn run_daemon(cfg: leech.config_store.LeechConfig) needs {
+    leech.transport.Transport,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    if cfg.schedules.is_empty() { fail CliError.Failed { message: "no schedules configured" } }
+    let scheduler: leech.automation.Scheduler = new_scheduler(cfg)?
+    let engine: leech.engine.Engine = open_engine(cfg)?
+    defer leech.engine.Engine.close(move engine)
+    std.sys.Stdio.eprintln("leech: running ${cfg.schedules.len()} schedules")
+    while !std.tasks.scope_cancelled() {
+        let .Some(due) = scheduler.next_due_ns() else {
+            fail CliError.Failed { message: "no schedule will ever run again" }
+        }
+        let now: i64 = std.sys.Clock.wall().ns
+        if due > now {
+            let wait_ms: i64 = std.num.min<i64>((due - now) / 1_000_000 + 1, MAX_SLEEP_MS)
+            std.sys.Clock.sleep(std.time.millis(wait_ms))
+            continue
+        }
+        let events: Vec<leech.automation.AutomationEvent> = scheduler.run_due(mut engine, now)
+        print_events(events, scheduler.take_logs())?
+        for v in scheduler.views() {
+            if v.last_run_ns != Option.Some(now) { continue }
+            if v.last_error is .Some(e) { std.sys.Stdio.eprintln("leech: schedule ${v.name} failed: ${one_line(e)}") }
+        }
+    }
+}

@@ -1,0 +1,2 @@
+# Blood is not yet in GitHub Linguist; map .blood files to C for language detection.
+*.blood linguist-detectable=true linguist-language=C

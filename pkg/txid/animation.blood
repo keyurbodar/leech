@@ -1,0 +1,155 @@
+/// The animation key: where X's loading animation would be at a time picked by the site key.
+///
+/// The arithmetic imitates the browser: `toFixed(2)` rounding, `Math.round`, and JavaScript's
+/// hexadecimal printing of fractions. The output is hashed, so every digit counts.
+namespace leech.txid
+
+priv const FRAME_LEN: u64 = 11
+priv const TOTAL_TIME: f64 = 4096.0
+
+/// The numbers in one SVG path, one row per `C` segment. Signs are dropped, as the reference does.
+priv fn path_rows(d: str) -> Vec<Vec<f64>> {
+    let rows: Vec<Vec<f64>> = []
+    // The path opens with a fixed 9-byte `M 10,30 C`.
+    if d.len() <= 9 { return rows }
+    let row: Vec<f64> = []
+    let value: f64 = 0.0
+    let in_number: bool = false
+    for i in 9..d.len() {
+        let c: u8 = d.byte(i)
+        if c >= '0' && c <= '9' {
+            value = value * 10.0 + (c - '0').to_f64()
+            in_number = true
+            continue
+        }
+        if in_number {
+            row.push(value)
+            value = 0.0
+            in_number = false
+        }
+        if c == 'C' {
+            rows.push(move row)
+            row = []
+        }
+    }
+    if in_number { row.push(value) }
+    rows.push(move row)
+    rows
+}
+
+/// `x` rounded to two decimals as JavaScript's `parseFloat(x.toFixed(2))`.
+priv fn fixed2(x: f64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed(x, 2)) ?? 0.0
+}
+
+/// Maps a byte-ranged `value` onto `lo..=hi`.
+priv fn scale(value: f64, lo: f64, hi: f64) -> f64 {
+    value * (hi - lo) / 255.0 + lo
+}
+
+priv fn lerp(a: f64, b: f64, f: f64) -> f64 {
+    a * (1.0 - f) + b * f
+}
+
+priv fn bezier(a: f64, b: f64, m: f64) -> f64 {
+    3.0 * a * (1.0 - m) * (1.0 - m) * m + 3.0 * b * (1.0 - m) * m * m + m * m * m
+}
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` at `time`, extended in a straight line outside `0..1`.
+priv fn cubic_value(x1: f64, y1: f64, x2: f64, y2: f64, time: f64) -> f64 {
+    if time <= 0.0 {
+        let slope: f64 = if x1 > 0.0 { y1 / x1 } else if y1 == 0.0 && x2 > 0.0 { y2 / x2 } else { 0.0 }
+        return slope * time
+    }
+    if time >= 1.0 {
+        let slope: f64 = if x2 < 1.0 {
+            (y2 - 1.0) / (x2 - 1.0)
+        } else if x2 == 1.0 && x1 < 1.0 {
+            (y1 - 1.0) / (x1 - 1.0)
+        } else {
+            0.0
+        }
+        return 1.0 + slope * (time - 1.0)
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let mid: f64 = 0.0
+    // The reference loops until `lo` meets `hi`; halving 0..1 runs out of f64 precision long
+    // before 200 steps, so the cap only guards against NaN.
+    for _ in 0..200 {
+        mid = (lo + hi) / 2.0
+        let x: f64 = bezier(x1, x2, mid)
+        if std.f64.abs(time - x) < 0.00001 { break }
+        if x < time { lo = mid } else { hi = mid }
+    }
+    bezier(y1, y2, mid)
+}
+
+/// Appends non-negative `x` in lowercase hexadecimal without its point: `0.5` is `08`, `1.0` is `1`.
+priv fn push_hex_f64(mut out: str, x: f64) {
+    let whole: f64 = std.f64.floor(x)
+    std.text.push_hex_u64(mut out, whole.to_u64(), 1)
+    let frac: f64 = x - whole
+    // An f64 fraction below 1 with two decimals ends within 16 hex digits.
+    for _ in 0..64 {
+        if frac <= 0.0 { break }
+        frac = frac * 16.0
+        let digit: f64 = std.f64.floor(frac)
+        std.text.push_hex_u64(mut out, digit.to_u64(), 1)
+        frac = frac - digit
+    }
+}
+
+/// The animation key of one 11-number `row` at fraction `t` of the animation.
+priv fn animate(row: [f64], t: f64) -> str fails { TxIdError } {
+    if row.len() < FRAME_LEN {
+        fail TxIdError.Layout { message: "an animation row has ${row.len()} numbers, expected 11" }
+    }
+    let eased: f64 = cubic_value(
+        fixed2(scale(row[7], 0.0, 1.0)),
+        fixed2(scale(row[8], -1.0, 1.0)),
+        fixed2(scale(row[9], 0.0, 1.0)),
+        fixed2(scale(row[10], -1.0, 1.0)),
+        t,
+    )
+    let out: str = ""
+    for i in 0..3 {
+        let channel: f64 = std.num.clamp<f64>(lerp(row[i], row[i + 3], eased), 0.0, 255.0)
+        std.text.push_hex_u64(mut out, std.f64.floor(channel + 0.5).to_u64(), 1)
+    }
+    let degrees: f64 = lerp(0.0, std.f64.floor(scale(row[6], 60.0, 360.0)), eased)
+    let radians: f64 = degrees * std.f64.PI / 180.0
+    let cos: f64 = std.f64.abs(fixed2(std.f64.cos(radians)))
+    let sin: f64 = std.f64.abs(fixed2(std.f64.sin(radians)))
+    // The rotation matrix [cos, -sin, sin, cos] with its signs dropped, then a zero translation.
+    push_hex_f64(mut out, cos)
+    push_hex_f64(mut out, sin)
+    push_hex_f64(mut out, sin)
+    push_hex_f64(mut out, cos)
+    out.push("00")
+    out
+}
+
+/// The animation key for `key` given the path data `d` and the script's byte positions: the first
+/// picks the row, the rest multiply into the frame time.
+priv fn animation_key(key: [u8], d: str, indices: [u64]) -> str fails { TxIdError } {
+    if indices.len() < 2 {
+        fail TxIdError.Layout { message: "found ${indices.len()} key positions, expected at least 2" }
+    }
+    for i in indices {
+        if i >= key.len() {
+            fail TxIdError.Layout { message: "key position $i is past the ${key.len()}-byte key" }
+        }
+    }
+    let rows: Vec<Vec<f64>> = path_rows(d)
+    let at: u64 = (key[indices[0]] % 16).to_u64()
+    if at >= rows.len() {
+        fail TxIdError.Layout { message: "animation row $at of ${rows.len()}" }
+    }
+    let product: f64 = 1.0
+    for i in 1..indices.len() {
+        product = product * (key[indices[i]] % 16).to_f64()
+    }
+    let frame_time: f64 = std.f64.floor(product / 10.0 + 0.5) * 10.0
+    animate(rows[at], frame_time / TOTAL_TIME)?
+}

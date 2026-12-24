@@ -1,0 +1,102 @@
+/// Tier 3: the public FxTwitter v2 API, used when no cookie can serve a request.
+namespace leech.transport
+
+/// The public instance. Pass another `base_url` for a self-hosted FxEmbed.
+pub const FXTWITTER_URL: str = "https://api.fxtwitter.com"
+/// FxTwitter asks API clients to identify themselves.
+pub const FXTWITTER_USER_AGENT: str = "leech/0.1"
+
+priv const FXTWITTER_TIMEOUT_MS: u64 = 15_000
+priv const FXTWITTER_MAX_COUNT: u32 = 100
+
+/// Namespace for the FxTwitter calls. Each returns the raw response whatever its status, so the
+/// caller decides what a 404 or a 503 means.
+@derive(Copy)
+pub struct FxTwitterClient {}
+
+/// `base_url` without its trailing slashes, `path`, then `value` encoded as one path segment.
+priv fn fx_url(base_url: str, path: str, value: str) -> str {
+    let end: u64 = base_url.len()
+    while end > 0 && base_url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let out: str = base_url[0..end].clone()
+    out.push(path)
+    std.url.encode_component(mut out, value)
+    out
+}
+
+/// `handle` without a leading `@`.
+priv fn bare_handle(handle: str) -> str {
+    let h: str = handle.trim()
+    if h.starts_with("@") { h[1..h.len()].clone() } else { h }
+}
+
+/// Appends `count` (clamped to FxTwitter's `1..=100`) and `cursor`.
+priv fn fx_page(url: str, count: u32, cursor: Option<str>) -> str {
+    let n: u32 = std.num.clamp<u32>(count, 1, FXTWITTER_MAX_COUNT)
+    let out: str = ""
+    std.url.push_with_query(mut out, url, "count", "$n")
+    if cursor is .Some(c) {
+        let paged: str = ""
+        std.url.push_with_query(mut paged, out, "cursor", c)
+        return paged
+    }
+    out
+}
+
+priv fn fx_get(move url: str) -> HttpResponse needs { Transport } fails { TransportError } {
+    Transport.send(HttpRequest {
+        method: "GET",
+        url: move url,
+        headers: [
+            Header { name: "User-Agent", value: FXTWITTER_USER_AGENT },
+            Header { name: "Accept", value: "application/json" },
+        ],
+        body: .None,
+        timeout_ms: FXTWITTER_TIMEOUT_MS,
+    })?
+}
+
+/// One post: `/2/status/{id}`.
+pub fn FxTwitterClient.fetch_status(base_url: str, id: str) -> HttpResponse needs { Transport } fails { TransportError } {
+    fx_get(fx_url(base_url, "/2/status/", id))?
+}
+
+/// A post with its author's thread: `/2/thread/{id}`.
+pub fn FxTwitterClient.fetch_thread(base_url: str, id: str) -> HttpResponse needs { Transport } fails { TransportError } {
+    fx_get(fx_url(base_url, "/2/thread/", id))?
+}
+
+/// A profile: `/2/profile/{handle}`.
+pub fn FxTwitterClient.fetch_profile(base_url: str, handle: str) -> HttpResponse needs { Transport } fails { TransportError } {
+    fx_get(fx_url(base_url, "/2/profile/", bare_handle(handle)))?
+}
+
+/// One page of a profile's posts: `/2/profile/{handle}/statuses`.
+pub fn FxTwitterClient.fetch_profile_statuses(base_url: str, handle: str, count: u32, cursor: Option<str>) -> HttpResponse needs { Transport } fails { TransportError } {
+    let url: str = fx_url(base_url, "/2/profile/", bare_handle(handle))
+    url.push("/statuses")
+    fx_get(fx_page(url, count, cursor))?
+}
+
+/// One page of a profile's articles: `/2/profile/{handle}/articles`.
+pub fn FxTwitterClient.fetch_profile_articles(base_url: str, handle: str, count: u32, cursor: Option<str>) -> HttpResponse needs { Transport } fails { TransportError } {
+    let url: str = fx_url(base_url, "/2/profile/", bare_handle(handle))
+    url.push("/articles")
+    fx_get(fx_page(url, count, cursor))?
+}
+
+/// One page of search results: `/2/search`. `feed` is `latest`, `top` or `media`; an empty `feed`
+/// leaves the choice to the server.
+pub fn FxTwitterClient.fetch_search(base_url: str, query: str, feed: str, count: u32, cursor: Option<str>) -> HttpResponse needs { Transport } fails { TransportError } {
+    let base: str = fx_url(base_url, "/2/search", "")
+    let url: str = ""
+    std.url.push_with_query(mut url, base, "q", query)
+    if feed.len() > 0 {
+        let with_feed: str = ""
+        std.url.push_with_query(mut with_feed, url, "feed", feed)
+        url = with_feed
+    }
+    fx_get(fx_page(url, count, cursor))?
+}

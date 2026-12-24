@@ -1,0 +1,31 @@
+/// Background automation: cron schedules that sync feeds through the engine, and sandboxed Lua
+/// hooks that turn newly fetched posts into events.
+namespace leech.automation
+
+/// Something a schedule or script wants subscribers to know about.
+@derive(Eq, Show, std.Json)
+pub struct AutomationEvent {
+    pub topic: str
+    pub resource_uri: str
+    pub summary: str
+    pub post_ids: Vec<str>
+    pub timestamp_ns: i64
+}
+
+/// Why a schedule or script could not run.
+@derive(Eq, Show)
+pub enum AutomationError {
+    /// A schedule's cron expression did not parse.
+    BadCron { schedule: str, message: str },
+    /// No schedule has this name.
+    UnknownSchedule { name: str },
+    /// A schedule names a strategy that does not exist, or lacks what its strategy needs.
+    BadSchedule { schedule: str, message: str },
+    /// A script could not be read, compiled or run.
+    Script { message: str },
+    /// The engine could not serve a sync.
+    Engine { message: str },
+}
+
+/// The MCP resource that a topic's events are published under.
+pub fn watch_uri(topic: str) -> str { "leech://watch/$topic" }
