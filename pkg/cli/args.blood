@@ -94,12 +94,16 @@ pub enum Verb {
         @cli.Command(positional: true, help: "Post ID or URL")
         target: str,
     },
-    /// Fetch recent posts from feeds: @handle, list:<id>, home or bookmarks.
+    /// Fetch recent posts from feeds: @handle, articles:@handle, list:<id>, home or bookmarks.
     Posts {
         @cli.Command(positional: true, help: "@handle, user:<id>, list:<id>, home or bookmarks")
         targets: Vec<str>,
-        @cli.Command(short: "n", default: "20", help: "Posts to print")
-        limit: u64,
+        @cli.Command(short: "n", help: "Posts to print (default 20, or 2000 with --since)")
+        limit: Option<u64>,
+        @cli.Command(help: "Fetch from the user's Articles tab (UserArticlesTweets)")
+        articles: bool,
+        @cli.Command(help: "Fetch posts within a time window (e.g. 48h, 7d, 30m) or Unix epoch")
+        since: Option<str>,
         @cli.Command(help: "next_cursor from an earlier result")
         cursor: Option<str>,
     },
@@ -112,8 +116,10 @@ pub enum Verb {
     List {
         @cli.Command(positional: true, help: "List ID or URL")
         list_id: str,
-        @cli.Command(short: "n", default: "20", help: "Posts to print")
-        limit: u64,
+        @cli.Command(short: "n", help: "Posts to print (default 20, or 2000 with --since)")
+        limit: Option<u64>,
+        @cli.Command(help: "Fetch posts within a time window (e.g. 48h, 7d, 30m) or Unix epoch")
+        since: Option<str>,
         @cli.Command(help: "next_cursor from an earlier result")
         cursor: Option<str>,
     },

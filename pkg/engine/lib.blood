@@ -31,6 +31,8 @@ pub struct EngineOptions {
     pub thread_mode: Option<str> = .None
     /// Most requests to spend. A read that runs out returns what it has, marked `partial`.
     pub budget: Option<u32> = .None
+    /// Optional Unix epoch seconds cutoff: stop paging once posts are older than this timestamp.
+    pub since_epoch: Option<i64> = .None
 }
 
 /// The options used when the caller sets nothing.
@@ -42,6 +44,7 @@ pub fn EngineOptions.defaults() -> EngineOptions {
         max_quote_depth: .None,
         thread_mode: .None,
         budget: .None,
+        since_epoch: .None,
     }
 }
 

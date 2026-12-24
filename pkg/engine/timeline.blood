@@ -9,11 +9,12 @@
 namespace leech.engine
 
 /// Pages one source may take in one read.
-priv const MAX_PAGES: u32 = 50
+priv const MAX_PAGES: u32 = 150
 
 /// What a source reads.
 priv enum FeedKind {
     User { handle: Option<str>, id: Option<str> },
+    UserArticles { handle: Option<str>, id: Option<str> },
     List { id: str },
     Home,
     Bookmarks,
@@ -47,6 +48,7 @@ priv struct Source {
     priv pages: u32
     priv done: bool
     priv problem: Option<str>
+    priv since_epoch: Option<i64>
 }
 
 priv fn feed_label(kind: FeedKind) -> str {
@@ -56,6 +58,13 @@ priv fn feed_label(kind: FeedKind) -> str {
             .None => {
                 let user_id: str = id.clone() ?? ""
                 "user_id:$user_id"
+            }
+        },
+        .UserArticles { handle, id } => match handle {
+            .Some(h) => "articles:$h",
+            .None => {
+                let user_id: str = id.clone() ?? ""
+                "articles_id:$user_id"
             }
         },
         .List { id } => "list:$id",
@@ -96,6 +105,7 @@ priv fn open_source(
         pages: 0,
         done: limit == 0,
         problem: .None,
+        since_epoch: opts.since_epoch.clone(),
     }
     if opts.cursor is .Some(text) {
         let c: PageCursor = page_cursor_decode(text)?
@@ -161,6 +171,12 @@ priv fn page_call(e: Engine, src: Source) -> Call {
                 fx = Option.Some(FxCall.Statuses { handle: h.clone(), count: few, cursor: cursor_value(cursor) })
             }
         }
+        .UserArticles { handle, id } => {
+            if id is .Some(user_id) { cookie = [user_articles_op(user_id, count, cursor)] }
+            if handle is .Some(h) {
+                fx = Option.Some(FxCall.Articles { handle: h.clone(), count: few, cursor: cursor_value(cursor) })
+            }
+        }
         .List { id } => { cookie = [list_timeline_op(id, count, cursor)] }
         .Home => {
             cookie = [personal_timeline_op("HomeLatestTimeline", count, cursor)]
@@ -213,6 +229,16 @@ priv fn take_page(mut src: Source, mut g: Gather, reply: Result<Reply, str>, now
                 .Err(_) => "",
             }
             let leech.parser.ParsedTimeline { item_ids, posts, users, top_cursor, bottom_cursor, pinned_id, .. } = move page
+            let crossed_cutoff: bool = false
+            if src.since_epoch is .Some(cutoff) {
+                let pin_str: str = pinned_id.clone() ?? (src.pinned.clone() ?? "")
+                for p in posts {
+                    if p.id != pin_str && item_ids.contains(p.id) && p.created_at_epoch > 0 && p.created_at_epoch < cutoff {
+                        crossed_cutoff = true
+                        break
+                    }
+                }
+            }
             gather_add(mut g, move posts, move users)
             if src.pages == 1 && src.loaded == 0 { src.top_cursor = top_cursor.clone() }
             if pinned_id is .Some(p) { src.pinned = Option.Some(p.clone()) }
@@ -220,9 +246,10 @@ priv fn take_page(mut src: Source, mut g: Gather, reply: Result<Reply, str>, now
             for id in item_ids { push_item(mut src, id) }
             src.cursor = .None
             // X repeats the last cursor forever, so a page with nothing new is the end.
-            if src.items.len() > before {
+            if src.items.len() > before && !crossed_cutoff {
                 if bottom_cursor is .Some(c) { src.cursor = Option.Some(PageCursor { tier, value: c.clone() }) }
             }
+            if crossed_cutoff { src.done = true }
             join_older(mut src, item_ids)
             check_done(mut src)
         }
@@ -376,6 +403,15 @@ priv fn read_sources(
     let absent: Vec<str> = shown.filter({ id => !held.contains(id) })
     if !absent.is_empty() {
         let _ = take_cached_posts(mut e, mut g, absent, true)?
+    }
+    if opts.since_epoch is .Some(cutoff) {
+        let fresh_ids: std.SecureMap<str, ()> = std.SecureMap.with_key(e.key)
+        for p in g.posts {
+            if p.created_at_epoch == 0 || p.created_at_epoch >= cutoff {
+                fresh_ids.insert(p.id.clone(), ())
+            }
+        }
+        shown.retain({ id => fresh_ids.contains(id) })
     }
     let threads: Vec<leech.model.ThreadView> = stitch_feed(mut e, mut g, shown, opts)?
     let roots: Vec<str> = shown.clone()

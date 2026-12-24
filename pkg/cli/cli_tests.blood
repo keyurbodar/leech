@@ -84,8 +84,8 @@ test "global options work before and after the command" {
 }
 
 test "listing commands default to 20 posts" {
-    assert parsed("posts @a list:1")?.verb == Verb.Posts { targets: ["@a", "list:1"], limit: 20, cursor: .None }
-    assert parsed("list 84 -n 5 --cursor c")?.verb == Verb.List { list_id: "84", limit: 5, cursor: .Some("c") }
+    assert parsed("posts @a list:1")?.verb == Verb.Posts { targets: ["@a", "list:1"], limit: .None, articles: false, since: .None, cursor: .None }
+    assert parsed("list 84 -n 5 --cursor c")?.verb == Verb.List { list_id: "84", limit: .Some(5), since: .None, cursor: .Some("c") }
     assert parsed("home --latest")?.verb == Verb.Home { limit: 20, latest: true }
     assert parsed("bookmarks -n 3")?.verb == Verb.Bookmarks { limit: 3 }
 }

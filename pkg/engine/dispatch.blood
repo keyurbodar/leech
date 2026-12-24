@@ -175,6 +175,8 @@ priv fn send_wire(fx_url: str, wire: Wire) -> leech.transport.HttpResponse
             .Profile { handle } => leech.transport.FxTwitterClient.fetch_profile(fx_url, handle)?,
             .Statuses { handle, count, cursor } =>
                 leech.transport.FxTwitterClient.fetch_profile_statuses(fx_url, handle, count, cursor)?,
+            .Articles { handle, count, cursor } =>
+                leech.transport.FxTwitterClient.fetch_profile_articles(fx_url, handle, count, cursor)?,
             .Search { query, feed, count, cursor } =>
                 leech.transport.FxTwitterClient.fetch_search(fx_url, query, feed, count, cursor)?,
         },

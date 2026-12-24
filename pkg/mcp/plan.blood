@@ -2,7 +2,7 @@
 namespace leech.mcp
 
 pub const DEFAULT_LIMIT: u64 = 20
-pub const MAX_LIMIT: u64 = 500
+pub const MAX_LIMIT: u64 = 5000
 
 /// Most targets one call may name.
 pub const MAX_TARGETS: u64 = 100
@@ -83,6 +83,18 @@ priv fn x_url_segment(s: str) -> Option<str> {
 pub fn normalize_feed_target(raw: str) -> Option<str> {
     let s: str = raw.trim()
     if s == "home" || s == "bookmarks" { return .Some(s) }
+    if s.starts_with("articles:") {
+        let rest: str = s[9..s.len()].trim()
+        if rest.starts_with("user:") {
+            let id: str = digits_at(rest, 5)
+            return if leech.engine.is_numeric_id(id) && id.len() + 5 == rest.len() { .Some("articles:$rest") } else { .None }
+        }
+        let handle: str = x_url_segment(rest) ?? rest.clone()
+        return match leech.engine.normalize_handle(handle) {
+            .Some(h) => .Some("articles:@$h"),
+            .None => .None,
+        }
+    }
     if s.starts_with("user:") {
         let id: str = digits_at(s, 5)
         return if leech.engine.is_numeric_id(id) && id.len() + 5 == s.len() { .Some(s) } else { .None }

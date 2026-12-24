@@ -13,21 +13,17 @@ Fast, quota-aware X (Twitter) CLI, MCP server, and scheduler. Single native bina
 
 ## Performance
 
-| Operation | Median |
-| :--- | ---: |
-| MCP JSON-RPC dispatch | 150 ns |
-| Cookie pool acquire + release (16 accounts) | 210 ns |
-| `x-client-transaction-id` generation | 212 ns |
-| SQLite post lookup | 5.3 us |
-| 100-post self-thread stitch | 19.5 us |
-| 200-post dedup | 30.5 us |
-| 20-post GraphQL timeline parse | 64.1 us |
-| 100-block X Article to Markdown | 94.1 us |
-| Offline FTS5 cache search (`leech cache search`) | 7 ms |
-| Warm-cache multi-handle feed (`leech posts`) | 14 ms |
-| Live single post (`leech post 20`) | 560 ms |
-| Live search (`leech search`) | 675 ms |
-| Live 3-handle parallel fan-out (`--fresh`) | 1.70 s |
+Real live workloads against `api.x.com` (fresh, uncached `--fresh` runs, plus warm cache):
+
+| Workload | Wall Time | API Calls | Returned |
+| :--- | ---: | ---: | :--- |
+| `@base --articles -n 100` (all articles) | 3.14 s | 6 | 50/50 full Markdown articles, 0 duplicates |
+| `list 1799756060627968490 --since 48h` | 3.34 s | 3 | 204 items (290 posts, 165 users, 5 articles, 63 quotes) |
+| `@RobinhoodCrypto -n 1000` (full timeline depth) | 25.93 s | 46 | 817 items (961 posts, 118 threads, 6 articles, 91 quotes) |
+| 3-handle parallel fan-out (`--fresh`) | 1.70 s | 3 | Merged & deduplicated across 3 accounts |
+| Live search (`POST SearchTimeline` + `txid`) | 0.68 s | 1 | Signed natively, resumable cursor |
+| Warm-cache multi-handle feed | 14 ms | 0 | Served from SQLite cache |
+| Offline FTS5 search (`leech cache search`) | 7 ms | 0 | Full-text search across cached posts & articles |
 
 ## Build
 
@@ -94,8 +90,9 @@ emit_mcp_event = true
 ./leech post 20
 ./leech thread https://x.com/user/status/1234567890
 ./leech article https://x.com/user/status/1234567890
-./leech posts @karpathy @sama @elonmusk -n 20
-./leech list 1234567890 -n 50
+./leech posts @base --articles -n 100
+./leech posts @RobinhoodCrypto -n 1000
+./leech list https://x.com/i/lists/1799756060627968490 --since 48h
 ./leech search "from:karpathy" -n 10
 ./leech cache search "transformer" -n 10
 ./leech user @elonmusk @karpathy

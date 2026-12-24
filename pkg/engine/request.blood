@@ -20,6 +20,7 @@ priv enum FxCall {
     Thread { id: str },
     Profile { handle: str },
     Statuses { handle: str, count: u32, cursor: Option<str> },
+    Articles { handle: str, count: u32, cursor: Option<str> },
     Search { query: str, feed: str, count: u32, cursor: Option<str> },
 }
 
@@ -224,6 +225,16 @@ priv fn user_timeline_ops(user_id: str, count: u64, cursor: Option<PageCursor>) 
         web_op("UserTweets", move w),
         XOp { name: "ProfileTimeline", family: .Ios, variables: end_variables(move i) },
     ]
+}
+
+priv fn user_articles_op(user_id: str, count: u64, cursor: Option<PageCursor>) -> XOp {
+    let w = begin_variables()
+    w.field_str("userId", user_id)
+    w.field_u64("count", count)
+    put_flags(mut w, ["includePromotedContent", "withQuickPromoteEligibilityTweetFields"], false)
+    w.field_bool("withVoice", true)
+    put_cursor(mut w, cursor)
+    web_op("UserArticlesTweets", move w)
 }
 
 priv fn list_timeline_op(list_id: str, count: u64, cursor: Option<PageCursor>) -> XOp {

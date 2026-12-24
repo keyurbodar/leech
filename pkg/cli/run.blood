@@ -117,7 +117,7 @@ priv enum ReadPlan {
     Posts { ids: Vec<str> },
     Thread { id: str, with_replies: bool },
     Article { id: str },
-    Feed { targets: Vec<str>, limit: u64, cursor: Option<str> },
+    Feed { targets: Vec<str>, limit: u64, cursor: Option<str>, since_raw: Option<str> },
     Users { targets: Vec<str> },
     Find { query: str, mode: SearchMode, limit: u64, cursor: Option<str> },
     Cached { query: str, limit: u64 },
@@ -128,14 +128,35 @@ priv fn one_post_id(raw: str) -> str fails { CliError } {
     ids[0].clone()
 }
 
-priv fn feed_plan(raw: [str], limit: u64, cursor: Option<str>) -> ReadPlan fails { CliError } {
+priv fn parse_since_epoch(raw: str, now_sec: i64) -> i64 fails { CliError } {
+    let s: str = raw.trim()
+    if s.is_empty() { fail CliError.BadUsage { message: "--since cannot be empty" } }
+    let last: u8 = s.byte(s.len() - 1)
+    let mult: i64 = if last == 'h' || last == 'H' { 3600 }
+        else if last == 'd' || last == 'D' { 86_400 }
+        else if last == 'm' || last == 'M' { 60 }
+        else if last == 's' || last == 'S' { 1 }
+        else { 0 }
+    if mult > 0 {
+        let num_str: str = s[0..s.len() - 1].clone()
+        let n: u64 = try { std.num.parse_u64(num_str)? } catch {
+            _ => fail CliError.BadUsage { message: "bad --since duration \"$raw\" (use e.g. 48h, 7d, 30m)" }
+        }
+        return std.i64.saturating_sub(now_sec, std.i64.saturating_mul(n.to_i64(), mult))
+    }
+    try { std.num.parse_i64(s)? } catch {
+        _ => fail CliError.BadUsage { message: "bad --since value \"$raw\" (use e.g. 48h, 7d, or Unix epoch)" }
+    }
+}
+
+priv fn feed_plan(raw: [str], limit: u64, cursor: Option<str>, since_raw: Option<str>) -> ReadPlan fails { CliError } {
     check_targets(raw)?
     check_limit(limit)?
     let targets: Vec<str> = try { leech.mcp.plan_feed_targets(raw)? } catch { e => fail plan_failure(e) }
     if cursor is .Some(_) && targets.len() > 1 {
         fail CliError.BadUsage { message: "--cursor continues one target, so name a single target with it" }
     }
-    ReadPlan.Feed { targets, limit, cursor: cursor.clone() }
+    ReadPlan.Feed { targets, limit, cursor: cursor.clone(), since_raw: since_raw.clone() }
 }
 
 /// The read `verb` asks for, or `.None` when it is not a read.
@@ -148,15 +169,33 @@ priv fn read_plan(verb: Verb) -> Option<ReadPlan> fails { CliError } {
         },
         .Thread { target, with_replies } => .Some(ReadPlan.Thread { id: one_post_id(target)?, with_replies }),
         .Article { target } => .Some(ReadPlan.Article { id: one_post_id(target)? }),
-        .Posts { targets, limit, cursor } => .Some(feed_plan(targets, limit, cursor)?),
+        .Posts { targets, limit, articles, since, cursor } => {
+            let eff_limit: u64 = match limit {
+                .Some(n) => n,
+                .None => if since.is_some() { 2000 } else { 20 },
+            }
+            let mapped: Vec<str> = []
+            for t in targets {
+                if articles && !t.starts_with("articles:") {
+                    mapped.push("articles:$t")
+                } else {
+                    mapped.push(t.clone())
+                }
+            }
+            .Some(feed_plan(mapped, eff_limit, cursor, since)?)
+        },
         .User { targets } => {
             check_targets(targets)?
             let users: Vec<str> = try { leech.mcp.plan_user_targets(targets)? } catch { e => fail plan_failure(e) }
             .Some(ReadPlan.Users { targets: users })
         },
-        .List { list_id, limit, cursor } => {
+        .List { list_id, limit, since, cursor } => {
+            let eff_limit: u64 = match limit {
+                .Some(n) => n,
+                .None => if since.is_some() { 2000 } else { 20 },
+            }
             let target: str = if leech.engine.is_numeric_id(list_id) { "list:$list_id" } else { list_id.clone() }
-            let plan: ReadPlan = feed_plan([target], limit, cursor)?
+            let plan: ReadPlan = feed_plan([target], eff_limit, cursor, since)?
             if plan is .Feed { targets, .. } && !targets[0].starts_with("list:") {
                 fail CliError.BadUsage { message: "\"$list_id\" is not a list ID or list URL" }
             }
@@ -167,8 +206,8 @@ priv fn read_plan(verb: Verb) -> Option<ReadPlan> fails { CliError } {
             .Some(ReadPlan.Find { query: query.clone(), mode, limit, cursor: cursor.clone() })
         },
         // The engine reads the chronological home timeline, which is what `--latest` asks for.
-        .Home { limit, latest: _ } => .Some(feed_plan(["home"], limit, .None)?),
-        .Bookmarks { limit } => .Some(feed_plan(["bookmarks"], limit, .None)?),
+        .Home { limit, latest: _ } => .Some(feed_plan(["home"], limit, .None, .None)?),
+        .Bookmarks { limit } => .Some(feed_plan(["bookmarks"], limit, .None, .None)?),
         .Cache { verb: action } => match action {
             .Search { query, limit } => {
                 check_limit(limit)?
@@ -219,8 +258,12 @@ priv fn run_read(
             }
             format_article(article, p.format, p.tty)
         },
-        .Feed { targets, limit, cursor } => {
+        .Feed { targets, limit, cursor, since_raw } => {
             let opts = read_options(global, cfg, limit, cursor)
+            if since_raw is .Some(raw) {
+                let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+                opts.since_epoch = Option.Some(parse_since_epoch(raw, now_sec)?)
+            }
             format_feed(leech.engine.get_feed(mut engine, targets, opts)?, p.format, p.tty)
         },
         .Users { targets } => {

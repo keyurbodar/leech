@@ -6,6 +6,17 @@ priv const MULTIPLEX_LIMIT: u64 = 200
 
 /// The feed `raw` names, with its user id still to be looked up.
 priv fn feed_kind(raw: str) -> FeedKind fails { EngineError } {
+    if raw.starts_with("articles:") {
+        let rest: str = raw[9..raw.len()].trim()
+        return match leech.parser.parse_target(rest) {
+            .UserHandle { handle } => {
+                let .Some(name) = normalize_handle(handle) else { fail EngineError.BadTarget { target: raw.clone() } }
+                FeedKind.UserArticles { handle: Option.Some(name), id: .None }
+            }
+            .UserId { id } => FeedKind.UserArticles { handle: .None, id: Option.Some(id.clone()) },
+            _ => fail EngineError.BadTarget { target: raw.clone() },
+        }
+    }
     match leech.parser.parse_target(raw) {
         .UserHandle { handle } => {
             let .Some(name) = normalize_handle(handle) else { fail EngineError.BadTarget { target: raw.clone() } }
@@ -28,12 +39,15 @@ priv fn resolve_feeds(mut e: Engine, mut g: Gather, move kinds: Vec<FeedKind>) -
     let handles: Vec<str> = []
     let ids: Vec<str> = []
     for k in kinds {
-        if k is .User { handle, id } {
-            if id is .None {
-                if handle is .Some(h) { handles.push(h.clone()) }
-            } else if id is .Some(user_id) {
-                ids.push(user_id.clone())
+        match k {
+            .User { handle, id } | .UserArticles { handle, id } => {
+                if id is .None {
+                    if handle is .Some(h) { handles.push(h.clone()) }
+                } else if id is .Some(user_id) {
+                    ids.push(user_id.clone())
+                }
             }
+            _ => {},
         }
     }
     if handles.is_empty() && ids.is_empty() { return kinds }
@@ -44,28 +58,41 @@ priv fn resolve_feeds(mut e: Engine, mut g: Gather, move kinds: Vec<FeedKind>) -
     for k in kinds {
         match k {
             .User { handle, id } => {
-                let known_handle: Option<str> = handle.clone()
-                let known_id: Option<str> = id.clone()
-                for u in g.users {
-                    let same_handle: bool = match handle {
-                        .Some(h) => std.text.eq_ignore_ascii_case(u.handle, h),
-                        .None => false,
-                    }
-                    let same_id: bool = match id {
-                        .Some(user_id) => u.id == user_id,
-                        .None => false,
-                    }
-                    if !same_handle && !same_id { continue }
-                    known_id = Option.Some(u.id.clone())
-                    known_handle = normalize_handle(u.handle)
-                    break
-                }
+                let (known_handle, known_id) = match_resolved_user(g.users, handle, id)
                 out.push(FeedKind.User { handle: known_handle, id: known_id })
+            }
+            .UserArticles { handle, id } => {
+                let (known_handle, known_id) = match_resolved_user(g.users, handle, id)
+                out.push(FeedKind.UserArticles { handle: known_handle, id: known_id })
             }
             _ => out.push(k.clone()),
         }
     }
     out
+}
+
+priv fn match_resolved_user(
+    users: [leech.model.User],
+    handle: Option<str>,
+    id: Option<str>,
+) -> (Option<str>, Option<str>) {
+    let known_handle: Option<str> = handle.clone()
+    let known_id: Option<str> = id.clone()
+    for u in users {
+        let same_handle: bool = match handle {
+            .Some(h) => std.text.eq_ignore_ascii_case(u.handle, h),
+            .None => false,
+        }
+        let same_id: bool = match id {
+            .Some(user_id) => u.id == user_id,
+            .None => false,
+        }
+        if !same_handle && !same_id { continue }
+        known_id = Option.Some(u.id.clone())
+        known_handle = normalize_handle(u.handle)
+        break
+    }
+    (known_handle, known_id)
 }
 
 /// Reads one or more feeds: `@handle`, `user:<id>`, `list:<id>`, `home`, `bookmarks`, or their
