@@ -128,13 +128,15 @@ pub fn Engine.new(
             let pool: leech.pool.Pool = new_pool(cfg, accounts)
             // Without the saved health every cookie starts out healthy.
             leech.pool.Pool.restore(mut pool, mut store) ?? ()
+            let guest: leech.pool.GuestTokenManager = leech.pool.GuestTokenManager.new(leech.pool.WEB_BEARER)
+            let _ = leech.pool.GuestTokenManager.load_cached(mut guest, mut store) ?? false
             Engine {
                 cfg: cfg.clone(),
                 store: move store,
                 registry: leech.registry.Registry.new(),
                 txid,
                 pool,
-                guest: leech.pool.GuestTokenManager.new(leech.pool.WEB_BEARER),
+                guest,
                 posts,
                 users,
                 key,

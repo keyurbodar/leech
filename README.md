@@ -13,17 +13,17 @@ Fast, quota-aware X (Twitter) CLI, MCP server, and scheduler. Single native bina
 
 ## Performance
 
-Real live workloads against `api.x.com` (fresh, uncached `--fresh` runs, plus warm cache):
+Measured live against `api.x.com` (cold `--fresh` runs vs resident daemon `leech mcp --transport http`):
 
 | Workload | Wall Time | API Calls | Returned |
 | :--- | ---: | ---: | :--- |
-| `@base --articles -n 100` (all articles) | 3.14 s | 6 | 50/50 full Markdown articles, 0 duplicates |
-| `list 1799756060627968490 --since 48h` | 3.34 s | 3 | 204 items (290 posts, 165 users, 5 articles, 63 quotes) |
-| `@RobinhoodCrypto -n 1000` (full timeline depth) | 25.93 s | 46 | 817 items (961 posts, 118 threads, 6 articles, 91 quotes) |
-| 3-handle parallel fan-out (`--fresh`) | 1.70 s | 3 | Merged & deduplicated across 3 accounts |
-| Live search (`POST SearchTimeline` + `txid`) | 0.68 s | 1 | Signed natively, resumable cursor |
-| Warm-cache multi-handle feed | 14 ms | 0 | Served from SQLite cache |
-| Offline FTS5 search (`leech cache search`) | 7 ms | 0 | Full-text search across cached posts & articles |
+| Resident daemon: `@base` 50 full articles (194 KB) | **2.41 ms** | 0 | 50/50 full Markdown articles from RAM/SQLite |
+| Resident daemon: `list 1799756060627968490` (100 posts, 136 KB) | **2.52 ms** | 0 | 100 deduplicated posts from RAM/SQLite |
+| Resident daemon: `@RobinhoodCrypto` (100 posts, 73 KB) | **2.57 ms** | 0 | 100 deduplicated posts from RAM/SQLite |
+| Offline FTS5 search (`leech cache search`) | **6.7 ms** | 0 | Full-text search across cached posts & articles |
+| Cold `--fresh` `list 1799756060627968490 --since 48h --no-hydrate` | **1.91 s** | 2 | 200 items (283 posts), 0 duplicates |
+| Cold `--fresh` `@base --articles -n 100` | **3.14 s** | 6 | 50/50 full Markdown articles, 0 duplicates |
+| Cold `--fresh` `@RobinhoodCrypto -n 1000 --no-hydrate` (10-way sharded) | **16.4 s** | 91 | 1,000 items (1,136 posts), breaks 800-post cap |
 
 ## Build
 

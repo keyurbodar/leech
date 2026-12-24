@@ -121,10 +121,143 @@ pub fn get_feed(mut e: Engine, targets: [str], opts: EngineOptions) -> leech.mod
     let sources: Vec<Source> = []
     // Labels come from the targets as given, so [[feed_watermark]] finds them without a lookup.
     let resolved: Vec<FeedKind> = resolve_feeds(mut e, mut g, move kinds)?
+    if resolved.len() == 1 && opts.cursor is .None && opts.limit > 100 {
+        if resolved[0] is .User { handle: .Some(h), id: _ } {
+            let (_, healthy, _, _, _) = leech.pool.Pool.status_summary(e.pool)
+            if healthy >= 3 {
+                return get_feed_sharded(mut e, move g, h, resolved[0], labels[0], opts, now, healthy)?
+            }
+        }
+    }
+    let sources: Vec<Source> = []
     for i in 0..resolved.len() {
         sources.push(open_source(mut e, resolved[i], labels[i], opts, opts.limit, .Read, true, now)?)
     }
     read_sources(mut e, move g, move sources, std.text.join(labels, ","), opts.limit, opts)?
+}
+
+/// Parallel time-sharded deep timeline fetch: probes Page 1 to measure posting cadence, then fans
+/// out `N` non-overlapping `SearchTimeline` `since_time`/`until_time` windows concurrently across
+/// all healthy cookies instead of walking 40+ sequential `UserTweets` cursor pages.
+priv fn get_feed_sharded(
+    mut e: Engine,
+    move g: Gather,
+    handle: str,
+    user_kind: FeedKind,
+    label: str,
+    opts: EngineOptions,
+    now: i64,
+    healthy: u64,
+) -> leech.model.FeedResult
+    needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { EngineError }
+{
+    // If a fresh snapshot already satisfies `opts.limit`, serve straight from cache.
+    if !opts.fresh {
+        let probe_cached: Source = open_source(mut e, user_kind, label, opts, opts.limit, .Read, true, now)?
+        if probe_cached.done {
+            return read_sources(mut e, move g, [probe_cached], label, opts.limit, opts)?
+        }
+    }
+    // Step 1: Fetch Page 1 (20 posts) via UserTweets to measure real posting velocity.
+    let probe_opts: EngineOptions = opts.clone()
+    probe_opts.limit = 20
+    let probe_src: Source = open_source(mut e, user_kind, label, probe_opts, 20, .Read, false, now)?
+    let probes: Vec<Source> = [probe_src]
+    run_sources(mut e, mut g, mut probes, false)?
+    let page1_ids: Vec<str> = probes[0].items.clone()
+    let pin_id: str = probes[0].pinned.clone() ?? ""
+
+    // Compute newest & oldest non-pinned timestamps from Page 1.
+    let newest_ep: i64 = 0
+    let oldest_ep: i64 = 0
+    let counted: u64 = 0
+    for p in g.posts {
+        if p.id == pin_id || !page1_ids.contains(p.id) || p.created_at_epoch <= 0 { continue }
+        if newest_ep == 0 || p.created_at_epoch > newest_ep { newest_ep = p.created_at_epoch }
+        if oldest_ep == 0 || p.created_at_epoch < oldest_ep { oldest_ep = p.created_at_epoch }
+        counted += 1
+    }
+    if probes[0].cursor is .None || oldest_ep <= 0 || counted < 2 {
+        // Account has <= 20 posts or no timestamps; finish directly.
+        let depth: u8 = quote_depth(e, opts)
+        let threads: Vec<leech.model.ThreadView> = stitch_feed(mut e, mut g, page1_ids, opts)?
+        complete_graph(mut e, mut g, page1_ids, depth)?
+        save_gathered(mut e, mut g)?
+        return finish_feed(e.key, move g, label, page1_ids, threads, .None)
+    }
+
+    // Step 2: Estimate time span for `opts.limit` posts (1.25x margin, clamped to [7d, 1095d]).
+    let sample_span: i64 = std.num.max<i64>(newest_ep - oldest_ep, 3600)
+    let est_span: i64 = (sample_span * opts.limit.to_i64() * 125 / 100) / counted.to_i64()
+    let min_span: i64 = 7 * 86_400
+    let max_span: i64 = 1095 * 86_400
+    let clamped_span: i64 = std.num.clamp<i64>(est_span, min_span, max_span)
+    let start_ep: i64 = oldest_ep - clamped_span
+    if opts.since_epoch is .Some(cutoff) {
+        if cutoff > start_ep { start_ep = cutoff }
+    }
+    let end_ep: i64 = oldest_ep + 60
+    if start_ep >= end_ep {
+        let depth: u8 = quote_depth(e, opts)
+        let threads: Vec<leech.model.ThreadView> = stitch_feed(mut e, mut g, page1_ids, opts)?
+        complete_graph(mut e, mut g, page1_ids, depth)?
+        save_gathered(mut e, mut g)?
+        return finish_feed(e.key, move g, label, page1_ids, threads, .None)
+    }
+
+    // Step 3: Fan out N = min(healthy, 10) non-overlapping [since_time, until_time] SearchTimeline shards in parallel!
+    let shards_n: u64 = std.num.min<u64>(healthy, 10)
+    let window_sec: i64 = std.num.max<i64>((end_ep - start_ep) / shards_n.to_i64(), 3600)
+    let per_shard_limit: u64 = (opts.limit / shards_n) + 25
+    let sources: Vec<Source> = []
+    for i in 0..shards_n {
+        let hi: i64 = end_ep - (i.to_i64() * window_sec)
+        let lo: i64 = if i + 1 == shards_n { start_ep } else { hi - window_sec }
+        if lo >= hi { continue }
+        let q: str = "from:$handle since_time:${lo} until_time:${hi}"
+        let skind: FeedKind = FeedKind.Search { query: q.clone(), product: "Latest" }
+        let slabel: str = "shard:$handle:$i"
+        let sopts: EngineOptions = opts.clone()
+        sopts.fresh = true
+        sopts.limit = per_shard_limit
+        sources.push(open_source(mut e, skind, slabel, sopts, per_shard_limit, .Bulk, false, now)?)
+    }
+
+    let depth: u8 = quote_depth(e, opts)
+    run_sources(mut e, mut g, mut sources, depth > 0)?
+
+    // Merge Page 1 + all parallel shards, dedup, sort newest-first, truncate to opts.limit.
+    let shown: Vec<str> = page1_ids
+    for src in sources {
+        for id in src.items { shown.push(id.clone()) }
+    }
+    shown = dedup_ids(shown, e.key)
+    shown.sort_by { a, b => compare_ids(b, a) }
+    if opts.since_epoch is .Some(cutoff) {
+        let fresh_ids: std.SecureMap<str, ()> = std.SecureMap.with_key(e.key)
+        for p in g.posts {
+            if p.created_at_epoch == 0 || p.created_at_epoch >= cutoff {
+                fresh_ids.insert(p.id.clone(), ())
+            }
+        }
+        shown.retain({ id => fresh_ids.contains(id) })
+    }
+    shown.truncate(opts.limit)
+
+    let threads: Vec<leech.model.ThreadView> = stitch_feed(mut e, mut g, shown, opts)?
+    let roots: Vec<str> = shown.clone()
+    for t in threads { roots.append_cloned(t.post_ids) }
+    complete_graph(mut e, mut g, roots, depth)?
+    save_gathered(mut e, mut g)?
+    if !shown.is_empty() {
+        save_snapshot(mut e, label, Snapshot {
+            at_ns: now,
+            next_cursor: .None,
+            item_ids: shown.clone(),
+        })?
+    }
+    finish_feed(e.key, move g, label, shown, threads, .None)
 }
 
 /// Searches X. `mode` is `latest`, `top` or `media`; empty means `latest`.

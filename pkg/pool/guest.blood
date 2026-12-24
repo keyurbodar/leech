@@ -31,9 +31,37 @@ pub struct GuestTokenManager {
     priv retry_at_ns: i64,
 }
 
+pub const GUEST_STORE_KEY: str = "guest:token"
+
 /// A manager with no token yet. `bearer` is usually [[WEB_BEARER]].
 pub fn GuestTokenManager.new(bearer: str) -> GuestTokenManager {
     GuestTokenManager { bearer: bearer.clone(), token: .None, fetched_at_ns: 0, retry_at_ns: 0 }
+}
+
+/// Restores a previously saved guest token from `store`.
+pub fn GuestTokenManager.load_cached(mut g: GuestTokenManager, mut store: leech.store.Store) -> bool
+    needs { std.sys.Fs } fails { leech.store.StoreError }
+{
+    let .Some(raw) = leech.store.get_kv(mut store, GUEST_STORE_KEY)? else { return false }
+    let .Ok(sep) = try raw.find("|") else { return false }
+    let ts_str: str = raw[0..sep].clone()
+    let tok: str = raw[sep + 1..raw.len()].clone()
+    if tok.is_empty() { return false }
+    let ts: i64 = try { std.num.parse_i64(ts_str)? } catch { _ => return false }
+    g.token = .Some(tok)
+    g.fetched_at_ns = ts
+    true
+}
+
+/// Saves the current guest token to `store` so future CLI runs skip activation.
+pub fn GuestTokenManager.save_cached(g: GuestTokenManager, mut store: leech.store.Store)
+    needs { std.sys.Fs } fails { leech.store.StoreError }
+{
+    let val: str = match g.token {
+        .Some(tok) => "${g.fetched_at_ns}|$tok",
+        .None => "",
+    }
+    leech.store.set_kv(mut store, GUEST_STORE_KEY, val)?
 }
 
 /// Forgets the token, so the next [[GuestTokenManager.get]] activates a new one.

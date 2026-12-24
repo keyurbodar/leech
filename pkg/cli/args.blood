@@ -104,6 +104,8 @@ pub enum Verb {
         articles: bool,
         @cli.Command(help: "Fetch posts within a time window (e.g. 48h, 7d, 30m) or Unix epoch")
         since: Option<str>,
+        @cli.Command(help: "Skip extra quote and thread hydration calls for maximum speed")
+        no_hydrate: bool,
         @cli.Command(help: "next_cursor from an earlier result")
         cursor: Option<str>,
     },
@@ -120,6 +122,8 @@ pub enum Verb {
         limit: Option<u64>,
         @cli.Command(help: "Fetch posts within a time window (e.g. 48h, 7d, 30m) or Unix epoch")
         since: Option<str>,
+        @cli.Command(help: "Skip extra quote and thread hydration calls for maximum speed")
+        no_hydrate: bool,
         @cli.Command(help: "next_cursor from an earlier result")
         cursor: Option<str>,
     },

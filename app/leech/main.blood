@@ -2,14 +2,26 @@
 namespace leech.app
 
 pub fn main() -> u8 {
-    // The reactor owns the connection pool, so it stays provided for the life of the process.
+    // The reactor owns the connection pool and cached DNS, staying live for the process.
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
-        http.Client.Reactor(leech.transport.reactor_config()),
-        leech.transport.BloodTransport,
     } {
-        leech.cli.run_cli()
+        match (try std.crypto.SipKey.random()) {
+            .Ok(key) => provide {
+                http.HostLookup.CachedWithKey(key, 300_000_000_000),
+                http.Client.Reactor(leech.transport.reactor_config()),
+                leech.transport.BloodTransport,
+            } {
+                leech.cli.run_cli()
+            },
+            .Err(_) => provide {
+                http.Client.Reactor(leech.transport.reactor_config()),
+                leech.transport.BloodTransport,
+            } {
+                leech.cli.run_cli()
+            },
+        }
     }
 }

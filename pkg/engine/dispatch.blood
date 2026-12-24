@@ -227,6 +227,7 @@ priv fn guest_attempt(mut e: Engine, op: XOp, at: u64) -> Plan
     let token: str = try { leech.pool.GuestTokenManager.get(mut e.guest, now_ns())? } catch {
         err => fail refuse("guest token: $err")
     }
+    leech.pool.GuestTokenManager.save_cached(e.guest, mut e.store) ?? ()
     push_header(mut request, "x-guest-token", token)
     Plan.Send {
         attempt: Attempt {
