@@ -25,9 +25,15 @@ Measured live against `api.x.com` (cold `--fresh` runs vs resident daemon `leech
 | Cold `--fresh` `@base --articles -n 100` | **3.14 s** | 6 | 50/50 full Markdown articles, 0 duplicates |
 | Cold `--fresh` `@RobinhoodCrypto -n 1000 --no-hydrate` (10-way sharded) | **16.4 s** | 91 | 1,000 items (1,136 posts), breaks 800-post cap |
 
-## Build
+## Install
 
-Requires `blood` (`0.0.22`) and Clang 16+:
+Prebuilt Linux x86_64 binary (no toolchain required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/keyurbodar/leech/main/install.sh | sh
+```
+
+Or build from source (`blood` `0.0.23` and Clang 16+):
 
 ```bash
 blood pkg lock
