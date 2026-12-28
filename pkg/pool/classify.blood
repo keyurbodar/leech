@@ -37,7 +37,18 @@ priv fn note_error(mut scan: ErrorScan, error: std.json.Cursor) fails { std.json
     if !(error.kind()? is .Object) { return }
     for key in ["message", "name"] {
         if error.get_field(key)? is .Some(text) {
-            if (text.kind()? is .Str) && text.as_str()?.contains("PersistedQueryNotFound") { scan.drifted = true }
+            if text.kind()? is .Str {
+                let s: str = text.as_str()?
+                if s.contains("PersistedQueryNotFound")
+                    || s.contains("features cannot be null")
+                    || s.contains("Query: Unspecified")
+                    || s.contains("BadRequest")
+                {
+                    scan.drifted = true
+                } else if s.contains("Rate limit exceeded") {
+                    scan.limited = true
+                }
+            }
         }
     }
     if error.get_field("code")? is .Some(code) {

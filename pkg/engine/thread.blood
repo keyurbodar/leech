@@ -13,6 +13,8 @@ priv fn conversation_call(e: Engine, id: str, cursor: Option<PageCursor>) -> Cal
         steps: keep_cursor_tier(plan_steps(e.cfg.fallback, .None, conversation_ops(id, cursor), Option.Some(fx)), cursor),
         lane: .Read,
         account: .None,
+        expect: ExpectShape.Timeline,
+        affinity_key: .None,
     }
 }
 

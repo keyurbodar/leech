@@ -24,12 +24,23 @@ priv struct Refusal {
 
 priv fn refuse(why: str) -> Refusal { Refusal { why: why.clone() } }
 
+/// What response shape a call expects from X GraphQL.
+@derive(Copy, Eq)
+priv enum ExpectShape {
+    AnyData,
+    Timeline,
+}
+
 /// One read and the ways to answer it, best first.
 priv struct Call {
     priv steps: Vec<Step>
     priv lane: leech.model.TaskLane
     /// Only this account may serve the read.
     priv account: Option<str>
+    /// Expected GraphQL response shape (Timeline calls require `instructions`).
+    priv expect: ExpectShape = ExpectShape.AnyData
+    /// Optional target key for remembering which cookie can read account-scoped resources (e.g. private lists).
+    priv affinity_key: Option<str> = .None
 }
 
 /// The body that answered a [[Call]], and the tier it came from.
@@ -46,6 +57,8 @@ priv struct Progress {
     priv tried: Vec<str>
     /// Whether the current step's operation was already looked up again.
     priv refreshed: bool
+    /// Whether the current step has switched from compact to full features_json.
+    priv full_features: bool
     priv last_error: str
     priv outcome: Option<Result<Reply, str>>
 }
@@ -54,7 +67,9 @@ priv fn Progress.next_step(mut p: Progress, why: str) {
     p.last_error = why.clone()
     p.step += 1
     p.tries = 0
+    p.tried.clear()
     p.refreshed = false
+    p.full_features = false
 }
 
 priv enum Wire {
@@ -92,7 +107,7 @@ priv fn dispatch(mut e: Engine, mut t: Tally, calls: [Call]) -> Vec<Result<Reply
 {
     let progress: Vec<Progress> = []
     for _ in calls {
-        progress.push(Progress { step: 0, tries: 0, tried: [], refreshed: false, last_error: "no tier can answer this", outcome: .None })
+        progress.push(Progress { step: 0, tries: 0, tried: [], refreshed: false, full_features: false, last_error: "no tier can answer this", outcome: .None })
     }
     let used: Vec<str> = []
     loop {
@@ -125,9 +140,9 @@ priv fn dispatch(mut e: Engine, mut t: Tally, calls: [Call]) -> Vec<Result<Reply
                 .Cookie => {
                     let .Some(lease) = leases.try_pop() else { continue }
                     if !used.contains(lease.account_id) { used.push(lease.account_id.clone()) }
-                    settle_cookie(mut e, mut t, mut progress[call], move lease, op_name, is_mobile, tier, result)
+                    settle_cookie(mut e, mut t, calls[call], mut progress[call], move lease, op_name, is_mobile, tier, result)
                 }
-                .Guest { token } => settle_guest(mut e, mut progress[call], token, tier, result),
+                .Guest { token } => settle_guest(mut e, calls[call].expect, mut progress[call], token, tier, result),
                 .Nobody => settle_fx(mut progress[call], tier, result),
             }
         }
@@ -223,7 +238,7 @@ priv fn fx_attempt(fx: FxCall, at: u64) -> Attempt {
 priv fn guest_attempt(mut e: Engine, op: XOp, at: u64) -> Plan
     needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal }
 {
-    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, false)?
+    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, false, true)?
     let token: str = try { leech.pool.GuestTokenManager.get(mut e.guest, now_ns())? } catch {
         err => fail refuse("guest token: $err")
     }
@@ -241,6 +256,40 @@ priv fn guest_attempt(mut e: Engine, op: XOp, at: u64) -> Plan
     }
 }
 
+priv fn load_affinity(mut e: Engine, key: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(k) = key else { return .None }
+    try { leech.store.get_kv(mut e.store, "affinity:$k")? } catch { _ => .None }
+}
+
+priv fn save_affinity(mut e: Engine, key: Option<str>, account_id: str) needs { std.sys.Fs } {
+    let .Some(k) = key else { return }
+    let _ = try leech.store.set_kv(mut e.store, "affinity:$k", account_id)
+}
+
+priv fn acquire_with_affinity(
+    mut e: Engine,
+    call: Call,
+    op_name: str,
+    excluded: Vec<str>,
+    now: i64,
+) -> Result<leech.pool.CookieLease, leech.pool.PoolError> needs { std.sys.Fs } {
+    if call.account is .None {
+        if load_affinity(mut e, call.affinity_key) is .Some(pref) {
+            if !excluded.contains(pref) && e.account_ids.contains(pref) {
+                let pref_excl: Vec<str> = []
+                for id in e.account_ids {
+                    if id != pref { pref_excl.push(id.clone()) }
+                }
+                match (try leech.pool.Pool.acquire(mut e.pool, call.lane, op_name, pref_excl, now)) {
+                    .Ok(lease) => return Result.Ok(move lease),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    try leech.pool.Pool.acquire(mut e.pool, call.lane, op_name, excluded, now)
+}
+
 priv fn cookie_attempt(
     mut e: Engine,
     call: Call,
@@ -252,21 +301,21 @@ priv fn cookie_attempt(
 ) -> Plan needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal } {
     if p.tries >= MAX_COOKIE_TRIES { fail refuse(p.last_error) }
     if e.account_ids.is_empty() { fail refuse("no cookies are configured") }
-    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, true)?
+    let request: leech.transport.HttpRequest = unsigned_request(mut e, op, true, !p.full_features)?
     let excluded: Vec<str> = p.tried.clone()
     if call.account is .Some(only) {
         for id in e.account_ids {
             if id != only { excluded.push(id.clone()) }
         }
     }
+    let now: i64 = now_ns()
     // Leased last: from here to the push nothing can fail, so no lease is lost.
-    let got: Result<leech.pool.CookieLease, leech.pool.PoolError> =
-        try leech.pool.Pool.acquire(mut e.pool, call.lane, op.name, excluded, now_ns())
+    let got: Result<leech.pool.CookieLease, leech.pool.PoolError> = acquire_with_affinity(mut e, call, op.name, excluded, now)
     match move got {
         .Err(err) => {
             if leases.len() > 0 { return Plan.Wait }
             // A failed request says more than an empty pool does.
-            if p.tries > 0 { fail refuse(p.last_error) }
+            if p.tries > 0 || !p.tried.is_empty() { fail refuse(p.last_error) }
             fail refuse("no cookie for ${op.name}: $err")
         }
         .Ok(lease) => {
@@ -294,7 +343,7 @@ priv fn push_header(mut r: leech.transport.HttpRequest, name: str, value: str) {
 
 /// The request for `op` with everything but credentials. X refuses a POST without a transaction
 /// id, so one is required there; a GET goes out without it when it cannot be made.
-priv fn unsigned_request(mut e: Engine, op: XOp, may_bootstrap: bool) -> leech.transport.HttpRequest
+priv fn unsigned_request(mut e: Engine, op: XOp, may_bootstrap: bool, compact_features: bool) -> leech.transport.HttpRequest
     needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs } fails { Refusal }
 {
     let mobile: Option<leech.registry.OpSpec> = mobile_spec(op.name)
@@ -307,7 +356,7 @@ priv fn unsigned_request(mut e: Engine, op: XOp, may_bootstrap: bool) -> leech.t
     }
     let method: str = leech.registry.request_method(spec)
     let is_post: bool = method == "POST"
-    let url: str = leech.registry.build_graphql_url(spec, op.variables, true)
+    let url: str = leech.registry.build_graphql_url(spec, op.variables, compact_features)
     let path: str = "/i/api/graphql/${spec.query_id}/${spec.op_name}"
     if is_mobile {
         url = "${MOBILE_GRAPHQL_BASE}${url[leech.registry.GRAPHQL_BASE_URL.len()..url.len()]}"
@@ -353,26 +402,61 @@ priv fn transaction_id(mut e: Engine, method: str, path: str, may_bootstrap: boo
 
 // ---- after sending ----
 
-/// Whether an X response carries usable data and no account-level failure.
-/// X reports many auth/lock/rate-limit failures as HTTP 200 with `"data":{"user":{}},"errors":[...]`.
-priv fn has_data(resp: leech.transport.HttpResponse) -> bool {
+/// Whether `n` contains a timeline `instructions` array within 8 levels below `data`.
+priv fn has_instructions_under(n: std.json.DocNode, depth: u64) -> bool {
+    if n.get("instructions") is .Some(steps) && steps.is_array() { return true }
+    if depth >= 8 { return false }
+    let it: std.json.DocFields = n.fields()
+    while it.next(n) is .Some(f) {
+        if f.value.is_object() {
+            if has_instructions_under(f.value, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// Whether an X response carries usable data matching `expect` and no account-level failure.
+/// X reports many auth/lock/rate-limit failures as HTTP 200 with `"data":{"user":{}},"errors":[...]`,
+/// and returns empty envelopes like `{"data":{"list":{"tweets_timeline":{}}}}` for private lists
+/// when queried by a non-owner cookie.
+priv fn response_usable(resp: leech.transport.HttpResponse, expect: ExpectShape) -> bool {
     if resp.status != 200 { return false }
     if resp.body.contains("\"errors\"") {
         let kind: leech.pool.FailureKind = leech.pool.classify_x_error(resp.status, resp.body)
-        if kind is .AuthDead || kind is .Challenged || kind is .RateLimited {
+        if kind is .AuthDead || kind is .Challenged || kind is .RateLimited || kind is .SchemaDrift {
             return false
         }
     }
     let .Ok(doc) = try std.json.Doc.parse(resp.body) else { return false }
     let root = doc.root()
     let .Some(data) = root.get("data") else { return false }
-    // Empty data without errors is an answer: nothing exists under that id.
-    data.is_object() && (data.len() > 0 || root.get("errors").is_none())
+    if !data.is_object() { return false }
+    match expect {
+        .Timeline => has_instructions_under(data, 0),
+        .AnyData => data.len() > 0 || root.get("errors").is_none(),
+    }
+}
+
+/// Whether HTTP 200 JSON carried a `data` object without timeline `instructions` (e.g. non-owner
+/// cookie on a private list, or a stale timeline schema).
+priv fn is_empty_timeline_envelope(resp: leech.transport.HttpResponse, expect: ExpectShape) -> bool {
+    if !(expect is .Timeline) || resp.status != 200 { return false }
+    if resp.body.contains("\"errors\"") {
+        let kind: leech.pool.FailureKind = leech.pool.classify_x_error(resp.status, resp.body)
+        if kind is .AuthDead || kind is .Challenged || kind is .RateLimited || kind is .SchemaDrift {
+            return false
+        }
+    }
+    let .Ok(doc) = try std.json.Doc.parse(resp.body) else { return false }
+    let root = doc.root()
+    let .Some(data) = root.get("data") else { return false }
+    data.is_object() && !has_instructions_under(data, 0)
 }
 
 priv fn settle_cookie(
     mut e: Engine,
     mut t: Tally,
+    call: Call,
     mut p: Progress,
     move lease: leech.pool.CookieLease,
     op_name: str,
@@ -390,17 +474,50 @@ priv fn settle_cookie(
             p.last_error = "$op_name: $err"
         }
         .Ok(resp) => {
-            if has_data(resp) {
+            if response_usable(resp, call.expect) {
                 let rotated: Option<str> = leech.pool.Pool.release_success(mut e.pool, move lease, resp.headers, resp.latency_ms, now)
                 if rotated is .Some(ct0) { save_ct0(e, mut t, account, ct0) }
+                // Remember which cookie succeeded when we had to scan past empty envelopes (e.g. private lists).
+                if !p.tried.is_empty() { save_affinity(mut e, call.affinity_key, account) }
                 p.outcome = Option.Some(Result.Ok(Reply { tier: tier.clone(), body: resp.body.clone() }))
+                return
+            }
+            if is_empty_timeline_envelope(resp, call.expect) {
+                // Cookie itself is healthy; it just cannot see this timeline (e.g. private list)
+                // or the query/features drifted. Release without penalizing cookie health.
+                leech.pool.Pool.release_failure(mut e.pool, move lease, .SchemaDrift, resp.headers, now)
+                if !p.tried.contains(account) { p.tried.push(account) }
+                p.last_error = "$op_name: empty timeline envelope (no instructions)"
+                // Check if another healthy cookie remains to try.
+                let another_cookie: bool = has_untried_account(e, call, p.tried)
+                if another_cookie { return }
+                // Every cookie returned empty: try full_features once, then self-heal queryId/features once.
+                if !p.full_features {
+                    p.full_features = true
+                    p.tried.clear()
+                    return
+                }
+                if !is_mobile && !p.refreshed {
+                    p.refreshed = true
+                    if refresh_op(mut e, op_name, now) {
+                        p.tried.clear()
+                        return
+                    }
+                }
+                let why: str = p.last_error.clone()
+                p.next_step(why)
                 return
             }
             let kind: leech.pool.FailureKind = leech.pool.classify_x_error(resp.status, resp.body)
             leech.pool.Pool.release_failure(mut e.pool, move lease, kind, resp.headers, now)
             p.last_error = "$op_name: HTTP ${resp.status} ($kind)"
             if kind is .SchemaDrift {
-                // The cookie is fine; the query id is not. Look it up once, then give up on it.
+                // First try sending full features (some X endpoints reject stripped false flags with 400/422).
+                if (resp.status == 400 || resp.status == 422) && !p.full_features {
+                    p.full_features = true
+                    return
+                }
+                // The cookie is fine; the query id or features are out of date. Self-heal once, then fall through.
                 let why: str = p.last_error.clone()
                 if is_mobile || p.refreshed {
                     p.next_step(why)
@@ -416,8 +533,22 @@ priv fn settle_cookie(
     }
 }
 
-/// Looks `op_name` up in X's live scripts, which can take over a hundred requests, so at most once
-/// per [[REFRESH_EVERY_NS]]. `true` means a retry is worthwhile.
+priv fn has_untried_account(e: Engine, call: Call, tried: Vec<str>) -> bool {
+    if call.account is .Some(only) {
+        return !tried.contains(only)
+    }
+    for id in e.account_ids {
+        if tried.contains(id) { continue }
+        if leech.pool.Pool.account_state(e.pool, id) is .Some(st) {
+            if st is .Healthy || st is .Degraded { return true }
+        }
+    }
+    false
+}
+
+/// Self-heals `op_name` by scanning X's live scripts first, falling back to the GitHub API
+/// catalog if live bundle extraction fails. Throttled to at most once per [[REFRESH_EVERY_NS]].
+/// `true` means a retry is worthwhile.
 priv fn refresh_op(mut e: Engine, op_name: str, now: i64) -> bool
     needs { leech.transport.Transport, std.sys.Clock, std.sys.Fs }
 {
@@ -425,8 +556,13 @@ priv fn refresh_op(mut e: Engine, op_name: str, now: i64) -> bool
     // Another call in this wave has just done it.
     if e.refreshed.any({ r => r.0 == op_name }) { return true }
     e.refreshed.push((op_name.clone(), now))
-    let found = try leech.registry.refresh_from_live_x(mut e.registry, mut e.store, op_name)
-    found is .Ok(_)
+    let live = try leech.registry.refresh_from_live_x(mut e.registry, mut e.store, op_name)
+    if live is .Ok(_) { return true }
+    let synced = try leech.registry.sync_from_github(mut e.registry, mut e.store)
+    match synced {
+        .Ok(rep) => rep.ops_updated > 0,
+        .Err(_) => false,
+    }
 }
 
 /// Keeps a rotated `ct0` in the cookie file. The pool already uses it.
@@ -440,6 +576,7 @@ priv fn save_ct0(e: Engine, mut t: Tally, account: str, ct0: str) needs { std.sy
 
 priv fn settle_guest(
     mut e: Engine,
+    expect: ExpectShape,
     mut p: Progress,
     token: str,
     tier: str,
@@ -450,7 +587,7 @@ priv fn settle_guest(
         .Ok(resp) => {
             leech.pool.GuestTokenManager.observe(mut e.guest, token, resp.status, resp.headers)
             // Guests cannot see restricted posts, which X answers with an "unavailable" stub.
-            if has_data(resp) && !resp.body.contains("\"TweetUnavailable\"") {
+            if response_usable(resp, expect) && !resp.body.contains("\"TweetUnavailable\"") {
                 p.outcome = Option.Some(Result.Ok(Reply { tier: tier.clone(), body: resp.body.clone() }))
             } else {
                 p.next_step("guest: HTTP ${resp.status}")

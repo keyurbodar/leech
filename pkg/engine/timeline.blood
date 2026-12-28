@@ -200,6 +200,8 @@ priv fn page_call(e: Engine, src: Source) -> Call {
         steps: keep_cursor_tier(plan_steps(e.cfg.fallback, .None, cookie, fx), cursor),
         lane: src.lane,
         account,
+        expect: ExpectShape.Timeline,
+        affinity_key: Option.Some(src.label.clone()),
     }
 }
 
